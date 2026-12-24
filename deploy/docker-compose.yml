@@ -25,6 +25,8 @@ services:
     restart: unless-stopped
     ports:
       - "8787:8787"
+      # Optional HTTPS port for browser-local saving (showDirectoryPicker needs a secure context):
+      # - "8443:8443"
     environment:
       TORRENTPLAYER_PROFILE_DIR: /data
       TORRENTPLAYER_WEB_DIR: /opt/torrentplayer/ui
@@ -33,12 +35,18 @@ services:
       DIRECT_DOWNLOAD_DIR: /data/direct
       # Extra save folders (absolute container paths, comma separated); /data/direct is always allowed.
       AURORA_ALLOWED_DOWNLOAD_DIRS: ${AURORA_ALLOWED_DOWNLOAD_DIRS:-}
+      # Optional HTTPS listener (gateway starts a second TLS socket). Mount ./certs:/certs:ro.
+      AURORA_HTTPS_ADDR: ${AURORA_HTTPS_ADDR:-}
+      AURORA_HTTPS_CERT: ${AURORA_HTTPS_CERT:-}
+      AURORA_HTTPS_KEY: ${AURORA_HTTPS_KEY:-}
       AURORA_API_TOKEN: ${AURORA_API_TOKEN:-}
       TORRENTPLAYER_WEB_TOKEN: ${TORRENTPLAYER_WEB_TOKEN:-}
       TORRENTPLAYER_ALLOWED_HOSTS: ${TORRENTPLAYER_ALLOWED_HOSTS:-}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - ./data:/data
+      # TLS certificate + key for the optional HTTPS listener:
+      # - ./certs:/certs:ro
       # --- Optional custom download folders -------------------------------------------------
       # Mount an SMB/CIFS share (NAS or Windows PC) and whitelist /mnt/music in .env, e.g.
       # AURORA_ALLOWED_DOWNLOAD_DIRS=/mnt/music,/mnt/videos  (files land in /mnt/music/<taskId>/):

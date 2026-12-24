@@ -30,16 +30,22 @@ import base64
 import hmac
 import http.client
 import json
+import mimetypes
 import os
 import re
 import secrets
 import shutil
+import ssl
 import subprocess
 import threading
 import time
 import uuid
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+STREAM_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 UPSTREAM_HOST = os.environ.get("TORRENTPLAYER_UPSTREAM_HOST", "127.0.0.1")
 UPSTREAM_PORT = int(os.environ.get("TORRENTPLAYER_UPSTREAM_PORT", "8788"))
@@ -819,6 +825,56 @@ def add_batch(raw_items: list[str], target_dir: object = None) -> dict:
     }
 
 
+def resolve_links(body: dict) -> dict:
+    """Parses submitted links without queuing them (used by the browser 'save to my device' mode)."""
+    items: list[dict] = []
+    netdisk: list[dict] = []
+    errors: list[dict] = []
+    for raw in collect_batch_items(body):
+        for line in candidate_lines(raw):
+            share = parse_netdisk_link(line)
+            if share is not None:
+                entry = {"status": "netdisk", "kind": "netdisk", **share}
+                netdisk.append(entry)
+                continue
+            tokens = extract_tokens(line)
+            if not tokens:
+                errors.append(
+                    {"link": line[:200], "error": "未识别到链接：支持 http(s) / ftp / thunder / magnet"}
+                )
+                continue
+            for token in tokens:
+                try:
+                    info = parse_link(token)
+                except LinkError as error:
+                    errors.append({"link": token[:200], "error": str(error)})
+                    continue
+                items.append(
+                    {
+                        "link": token,
+                        "source": info["source"],
+                        "kind": info["kind"],
+                        "protocol": info["protocol"],
+                        "resolved": info["resolved"],
+                        "title": info["title"],
+                    }
+                )
+    return {"items": items, "netdisk": netdisk, "errors": errors}
+
+
+def _sanitize_filename(name: str, fallback: str = "download.bin") -> str:
+    cleaned = re.split(r"[\\/]", name)[-1]
+    cleaned = re.sub(r'[\x00-\x1f<>:"|?*]', "_", cleaned).strip().rstrip(". ")
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    return cleaned[:180]
+
+
+def _content_disposition(filename: str) -> str:
+    ascii_name = re.sub(r'[^\x20-\x7e]', "_", filename).replace('"', "_") or "download.bin"
+    return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(filename)}'
+
+
 def batch_task_action(action: str, raw_ids: object) -> dict:
     """Runs pause / resume / remove for one id or a list of ids."""
     if isinstance(raw_ids, str):
@@ -1025,14 +1081,28 @@ class GatewayHandler(BaseHTTPRequestHandler):
         return True
 
     def _handle_direct(self) -> bool:
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
         if not path.startswith("/api/direct/"):
             return False
+        query = parse_qs(parsed.query)
         if path == "/api/direct/list":
             if self.command not in ("GET", "POST"):
                 self._send_json(405, {"error": "Method not allowed"})
                 return True
             self._send_json(200, snapshot())
+            return True
+        if path == "/api/direct/proxy":
+            if self.command not in ("GET", "HEAD"):
+                self._send_json(405, {"error": "Method not allowed"})
+                return True
+            self._stream_remote(query, head=self.command == "HEAD")
+            return True
+        if path == "/api/direct/file":
+            if self.command not in ("GET", "HEAD"):
+                self._send_json(405, {"error": "Method not allowed"})
+                return True
+            self._serve_task_file(query, head=self.command == "HEAD")
             return True
         if self.command != "POST":
             self._send_json(405, {"error": "Method not allowed"})
@@ -1042,6 +1112,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if path == "/api/direct/add":
                 task = add_download(str(body.get("link") or ""), body.get("dir"))
                 self._send_json(200, {"task": task})
+            elif path == "/api/direct/resolve":
+                self._send_json(200, resolve_links(body))
             elif path == "/api/direct/pause":
                 self._send_json(200, {"ok": True, "task": pause_task(str(body.get("id") or ""))})
             elif path == "/api/direct/resume":
@@ -1063,6 +1135,169 @@ class GatewayHandler(BaseHTTPRequestHandler):
             log(f"direct API failed: {error}")
             self._send_json(500, {"error": f"下载器错误：{error}"})
         return True
+
+    # --- local save helpers (proxy / task file streaming) ---------------------------
+
+    def _stream_remote(self, query: dict, head: bool = False) -> None:
+        """Streams an http(s)/ftp URL to the browser without storing it on the server."""
+        raw_url = (query.get("url") or [""])[0].strip()
+        parsed = urlparse(raw_url)
+        if parsed.scheme not in ("http", "https", "ftp") or not parsed.netloc:
+            self._send_json(400, {"error": "只支持 http://、https:// 或 ftp:// 地址。"})
+            return
+        fallback_name = unquote(parsed.path.rsplit("/", 1)[-1]) or "download.bin"
+        requested_name = (query.get("name") or [""])[0]
+        filename = _sanitize_filename(requested_name or fallback_name)
+        headers = {"User-Agent": "Mozilla/5.0 (Aurora gateway local-save)"}
+        range_header = self.headers.get("Range")
+        if range_header:
+            headers["Range"] = range_header
+        try:
+            request = urllib.request.Request(raw_url, headers=headers, method="GET")
+            upstream = STREAM_OPENER.open(request, timeout=30)
+        except urllib.error.HTTPError as error:
+            self._send_json(502, {"error": f"下载源返回 HTTP {error.code}：{error.reason}"})
+            return
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            self._send_json(502, {"error": f"无法连接下载源：{error}"})
+            return
+        try:
+            status = int(getattr(upstream, "status", 0) or 200)
+            if status not in (200, 206):
+                self._send_json(502, {"error": f"下载源返回异常状态 HTTP {status}"})
+                return
+            upstream_headers = getattr(upstream, "headers", None)
+            content_type = None
+            length = None
+            content_range = None
+            accept_ranges = None
+            if upstream_headers is not None:
+                content_type = upstream_headers.get("Content-Type")
+                length = upstream_headers.get("Content-Length")
+                content_range = upstream_headers.get("Content-Range")
+                accept_ranges = upstream_headers.get("Accept-Ranges")
+            content_type = content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Disposition", _content_disposition(filename))
+            self.send_header("Cache-Control", "no-store")
+            if length is not None:
+                self.send_header("Content-Length", str(length))
+            if content_range:
+                self.send_header("Content-Range", str(content_range))
+            if accept_ranges:
+                self.send_header("Accept-Ranges", str(accept_ranges))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            if head:
+                return
+            while True:
+                chunk = upstream.read(131072)
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    break
+        except OSError:
+            pass
+        finally:
+            try:
+                upstream.close()
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
+
+    def _serve_task_file(self, query: dict, head: bool = False) -> None:
+        """Serves a finished gateway download to the browser (with Range support)."""
+        task_id = (query.get("id") or [""])[0].strip()
+        try:
+            index = int((query.get("index") or ["0"])[0])
+        except ValueError:
+            index = 0
+        with TASKS_LOCK:
+            task = find_task(task_id)
+            files = list(task.get("files") or []) if task else []
+            target_root = str((task or {}).get("targetDir") or BASE_DIR)
+        if not task:
+            self._send_json(404, {"error": "任务不存在。"})
+            return
+        if index < 0 or index >= len(files):
+            self._send_json(404, {"error": "文件不存在。"})
+            return
+        entry = files[index] if isinstance(files[index], dict) else {}
+        relative = str(entry.get("path") or "")
+        root_real = os.path.realpath(target_root)
+        abs_path = os.path.realpath(os.path.join(root_real, relative))
+        if abs_path != root_real and not abs_path.startswith(root_real + os.sep):
+            self._send_json(403, {"error": "文件路径不在允许的目录内。"})
+            return
+        if not os.path.isfile(abs_path):
+            self._send_json(404, {"error": "文件尚未下载完成或已被移动。"})
+            return
+        size = os.path.getsize(abs_path)
+        start, end = 0, size - 1
+        status = 200
+        range_header = (self.headers.get("Range") or "").strip()
+        if range_header.lower().startswith("bytes=") and size > 0:
+            spec = range_header[6:].split(",", 1)[0].strip()
+            if "-" in spec:
+                first, _, last = spec.partition("-")
+                try:
+                    if first == "":
+                        suffix = int(last)
+                        if suffix > 0:
+                            start = max(size - suffix, 0)
+                    else:
+                        start = int(first)
+                        if last != "":
+                            end = min(int(last), size - 1)
+                except ValueError:
+                    start, end, status = 0, size - 1, 200
+                if status == 200 and (start < 0 or start >= size or start > end):
+                    data = b""
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    return
+                if status == 200 and (start > 0 or end < size - 1):
+                    status = 206
+        length = max(end - start + 1, 0) if size > 0 else 0
+        filename = _sanitize_filename(str(entry.get("name") or os.path.basename(abs_path)))
+        content_type = mimetypes.guess_type(abs_path)[0] or "application/octet-stream"
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Disposition", _content_disposition(filename))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        if head or length == 0:
+            return
+        remaining = length
+        try:
+            with open(abs_path, "rb") as handle:
+                handle.seek(start)
+                while remaining > 0:
+                    chunk = handle.read(min(131072, remaining))
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        break
+                    remaining -= len(chunk)
+        except OSError:
+            pass
 
     # --- reverse proxy ---------------------------------------------------------------
 
@@ -1187,6 +1422,22 @@ def main() -> None:
         log(f"aria2 not ready at start-up: {error}")
     server = GatewayServer((host, port), GatewayHandler)
     log(f"listening on {host}:{port}, upstream {UPSTREAM_HOST}:{UPSTREAM_PORT}, downloads {BASE_DIR}")
+    https_addr = os.environ.get("AURORA_HTTPS_ADDR", "").strip()
+    https_cert = os.environ.get("AURORA_HTTPS_CERT", "").strip()
+    https_key = os.environ.get("AURORA_HTTPS_KEY", "").strip()
+    if https_addr and https_cert and https_key:
+        try:
+            https_host, https_port = parse_gateway_addr(https_addr)
+            https_server = GatewayServer((https_host, https_port), GatewayHandler)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(https_cert, https_key)
+            https_server.socket = context.wrap_socket(https_server.socket, server_side=True)
+            threading.Thread(
+                target=https_server.serve_forever, name="aurora-https", daemon=True
+            ).start()
+            log(f"listening (https) on {https_host}:{https_port}")
+        except (OSError, ssl.SSLError) as error:
+            log(f"https listener failed: {error}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

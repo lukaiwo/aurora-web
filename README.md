@@ -12,6 +12,7 @@ Aurora 把「找资源 → 下载 / 播放」收进一个页面：搜磁力、�
 - **Stream while downloading / 边下边播**: powered by librqbit and Aurora's own streaming engine — hit Play and seek. 点 Play 即可起播并支持拖动进度条。
 - **Direct downloads / 直链下载**: decodes `thunder://` (迅雷) links and accepts `magnet:`, `http(s)://`, `ftp://`; pause, resume, remove, and tasks come back after a restart. 迅雷链接自动解码，支持 `magnet:`、`http(s)://`、`ftp://`，可暂停、继续、移除，重启后自动恢复任务。
 - **Custom save folders / 自定义保存目录**: mount SMB/NFS shared folders into the container, whitelist them with `AURORA_ALLOWED_DOWNLOAD_DIRS`, then pick a folder in the Downloads page or pass `dir` to the API / MCP; non-whitelisted folders are rejected with `400`. 挂载 SMB/NFS 共享目录并加入白名单后，可在 Downloads 页选择或通过 API / MCP 的 `dir` 指定保存目录，越权目录返回 `400`。
+- **Save straight to this device / 直接保存到本机**: pick a folder on your own computer in the Downloads page (Chrome/Edge desktop over HTTPS) and stream direct links there without using server disk; finished server tasks (magnet, etc.) can also be saved into that folder — or fall back to a normal browser download on HTTP / other browsers. 在 Downloads 页选择本机文件夹后，直链可流式保存到本机；服务器下载完成的任务（含磁力）也可一键保存到该目录；无 HTTPS 或浏览器不支持时自动降级为浏览器下载。
 - **Netdisk recognition / 网盘链接识别**: paste Baidu Netdisk (百度网盘) and Quark (夸克网盘) share text, extract link and access code, copy / open the page in one click (no login or membership bypass). 粘贴百度网盘、夸克网盘分享文本自动提取链接与提取码，一键复制 / 打开网页（不绕过登录或会员解析）。
 - **Local library / 本地媒体库**: keeps watch progress grouped by torrent, resume anytime. 记录观看进度，按种子分组，随时续播。
 - **Network & privacy / 网络与隐私**: Direct, SOCKS5 proxy, WireGuard config; no telemetry, no account. 支持直连、SOCKS5 代理、WireGuard 配置，无遥测、无账号。
@@ -35,7 +36,7 @@ docker run -d --name aurora-web --restart unless-stopped \
 
 - **Data / 数据目录**: `/data` (`config/` settings, `data/` queue & library, `local/downloads/` torrent downloads, `direct/` direct downloads & task records).
 - **Ports / 端口**: 8787 public gateway, 8788 internal backend, 6800 aria2 RPC (loopback only).
-- **Environment / 环境变量**: `TORRENTPLAYER_WEB_TOKEN` (Bearer token for `/api`), `TORRENTPLAYER_ALLOWED_HOSTS` (extra allowed Hosts), `AURORA_API_TOKEN` (Bearer token for the automation API / MCP; loopback-only when empty), `AURORA_ALLOWED_DOWNLOAD_DIRS` (comma-separated extra save folders inside the container; see below). See `deploy/.env.example`.
+- **Environment / 环境变量**: `TORRENTPLAYER_WEB_TOKEN` (Bearer token for `/api`), `TORRENTPLAYER_ALLOWED_HOSTS` (extra allowed Hosts), `AURORA_API_TOKEN` (Bearer token for the automation API / MCP; loopback-only when empty), `AURORA_ALLOWED_DOWNLOAD_DIRS` (comma-separated extra save folders inside the container; see below), `AURORA_HTTPS_ADDR` / `AURORA_HTTPS_CERT` / `AURORA_HTTPS_KEY` (optional HTTPS listener for browser-local saving; see below). See `deploy/.env.example`.
 - **Container config / 容器配置**: `deploy/docker-compose.yml` ships a service named `aurora-web` with a `/healthz` healthcheck, JSON log rotation (`10m` × 3), `/data` volume and port 8787; `deploy/.env.example` holds the environment template. 含 `/healthz` 健康检查、日志轮转、`/data` 数据卷与 8787 端口映射。
 
 ### Custom download folders / 自定义保存目录
@@ -73,6 +74,21 @@ The default save folder is `DIRECT_DOWNLOAD_DIR` (`/data/direct` in the containe
    - MCP: `add_downloads` with `dir: "/mnt/music"`.
    - Every task is written to `<dir>/<taskId>/...`; tasks saved with a custom folder are restored to the same folder after a gateway restart. 每个任务落盘到 `<目录>/<任务ID>/`，网关重启后按原目录恢复。
    - A relative path or a folder not in the whitelist returns HTTP `400`. 相对路径或未列入白名单的目录返回 `400`。
+
+### Save to this device / 保存到本机
+
+The **Downloads** page has two save targets: **下载到服务器** (existing aria2 workflow) and **保存到本机** (browser-local). Downloads 页提供两种保存位置：
+
+- **保存到本机 + 选择本机目录**: In Chrome / Edge desktop over **HTTPS**, click **选择本机目录** to grant access to a folder on your own computer (`showDirectoryPicker`); the handle is remembered in IndexedDB. Direct links (`http(s)://`, `ftp://`, `thunder://` decoded) are streamed through the gateway's `/api/direct/proxy` into the chosen folder via the File System Access API — nothing is stored on the server disk. 选择目录后直链经网关代理流式写入本机目录，不占服务器磁盘。
+- **HTTP / unsupported browsers**: the same button falls back to a normal browser download (`Content-Disposition: attachment`); enable “Ask where to save each file” in the browser to pick a folder each time. Safari / Firefox / mobile cannot grant arbitrary folders. 非 HTTPS 或不支持的浏览器自动降级为浏览器默认下载。
+- **Magnet / torrent / multi-file tasks**: queue them with **下载到服务器**; once a task is `complete`, click **保存到本机** on the task to stream the files through `/api/direct/file` into the chosen local folder (or hand them to the browser download manager). 磁力/种子仍走服务器下载，完成后点任务上的“保存到本机”。
+- **HTTPS listener (for the folder picker)**: set `AURORA_HTTPS_ADDR=0.0.0.0:8443`, `AURORA_HTTPS_CERT=/certs/server.crt`, `AURORA_HTTPS_KEY=/certs/server.key`, publish port 8443 in compose and mount `./certs:/certs:ro`; the gateway starts a second TLS socket next to HTTP 8787. A self-signed certificate with the server IP in SAN works after trusting it on the client device. 需 HTTPS 时用以上环境变量启用 8443 端口，自签证书需在客户端设备信任。
+  ```bash
+  # example self-signed certificate (CN/SAN = server IP or hostname)
+  openssl req -x509 -newkey rsa:2048 -nodes -days 825 \
+    -keyout certs/server.key -out certs/server.crt \
+    -subj "/CN=aurora.local" -addext "subjectAltName=IP:<server-ip>,DNS:aurora.local"
+  ```
 
 ## Automation API / 自动化 API
 
@@ -351,6 +367,11 @@ The bundled frontend calls these without a token; they mirror the older API and 
 | `POST /api/direct/add` | `{"link": "...", "dir"?: "..."}` | `{ task }` |
 | `POST /api/direct/pause` / `resume` | `{"id": "..."}` | `{ ok, task }` |
 | `POST /api/direct/remove` | `{"id": "..."}` | `{ ok }` |
+| `POST /api/direct/resolve` | `{"text": "..."}` or `{"link": "..."}` / `{"links": [...]}` | `{ items: [{ link, source, kind, protocol, resolved, title }], netdisk, errors }` — parses links without queuing / 只解析不入队 |
+| `GET /api/direct/proxy?url=...&name=...` | — | Streams an `http(s)` / `ftp` URL to the browser (no server storage, `Range` forwarded; `Content-Disposition: attachment`). 浏览器本机保存用代理流 |
+| `GET /api/direct/file?id=...&index=0` | — | Streams a finished task file from disk (`Content-Disposition: attachment`, `Range` supported; `404` when missing). 取回服务器任务文件到本机 |
+
+> Local-save endpoints are unauthenticated page helpers like the other `/api/direct/*` routes; put the service behind a trusted LAN or reverse proxy if it is exposed. 本机保存接口与其余 `/api/direct/*` 一样免 token，暴露公网时请置于受信内网或反向代理后。
 
 ## MCP support / MCP 支持
 

@@ -43,6 +43,21 @@ export interface DirectList {
   aria2Error: string | null;
 }
 
+export interface ResolvedDirectLink {
+  link: string;
+  source: string;
+  kind: string;
+  protocol: string;
+  resolved: string;
+  title: string;
+}
+
+export interface DirectResolveResult {
+  items: ResolvedDirectLink[];
+  netdisk: unknown[];
+  errors: { link: string; error: string }[];
+}
+
 export class DirectApiError extends Error {
   readonly status: number;
 
@@ -91,6 +106,24 @@ export function addDirectDownload(link: string, dir?: string): Promise<DirectTas
     method: 'POST',
     body: JSON.stringify(dir ? { link, dir } : { link }),
   }).then((result) => result.task);
+}
+
+export function resolveDirectLinks(text: string): Promise<DirectResolveResult> {
+  return request<DirectResolveResult>('resolve', {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  });
+}
+
+/** Same-origin URL that streams a remote link through the gateway without storing it. */
+export function directProxyUrl(url: string, name?: string): string {
+  const query = name ? `url=${encodeURIComponent(url)}&name=${encodeURIComponent(name)}` : `url=${encodeURIComponent(url)}`;
+  return `/api/direct/proxy?${query}`;
+}
+
+/** Same-origin URL that serves a finished gateway task file to the browser. */
+export function directFileUrl(taskId: string, index = 0): string {
+  return `/api/direct/file?id=${encodeURIComponent(taskId)}&index=${String(index)}`;
 }
 
 export function pauseDirectDownload(id: string): Promise<void> {

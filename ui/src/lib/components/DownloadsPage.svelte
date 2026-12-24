@@ -12,18 +12,44 @@
   import { formatBytes } from '../format';
   import {
     addDirectDownload,
+    directFileUrl,
     directKindLabel,
     directProgress,
+    directProxyUrl,
     directStatusLabel,
     listDirectDownloads,
     pauseDirectDownload,
     removeDirectDownload,
+    resolveDirectLinks,
     resumeDirectDownload,
     type DirectList,
     type DirectTask,
   } from '../direct';
+  import {
+    chooseLocalDirectory,
+    filenameFromUrl,
+    getGrantedDirectory,
+    isAbortError,
+    responseErrorText,
+    sanitizeFilename,
+    saveResponseToDirectory,
+    supportsDirectoryPicker,
+    triggerBrowserDownload,
+    type LocalDirHandle,
+  } from '../localSave';
   import { copyText, linkKind, parseNetdiskLink, type LinkKind } from '../links';
   import type { IconName } from '../icons';
+
+  type SaveMode = 'server' | 'local';
+
+  interface LocalJob {
+    id: number;
+    name: string;
+    status: 'downloading' | 'done' | 'error' | 'cancelled';
+    received: number;
+    total: number | null;
+    error?: string;
+  }
 
   let listing = $state.raw<DirectList | null>(null);
   let loaded = $state(false);
@@ -31,6 +57,16 @@
   let input = $state('');
   /** Selected gateway target folder; empty means the default folder. */
   let targetDir = $state('');
+  /** Where a new download is saved: the server gateway or the user's own computer. */
+  let mode = $state<SaveMode>('server');
+  let pickerSupported = $state(false);
+  let localDir = $state.raw<LocalDirHandle | null>(null);
+  let pickingDir = $state(false);
+  let localError = $state<string | null>(null);
+  let localBusy = $state(false);
+  let localJobs = $state.raw<LocalJob[]>([]);
+  let localController: AbortController | null = null;
+  let jobSeq = 0;
   let adding = $state(false);
   let actionError = $state<string | null>(null);
   let notice = $state<string | null>(null);
@@ -54,6 +90,16 @@
 
   onMount(() => {
     let stopped = false;
+    pickerSupported = supportsDirectoryPicker();
+    if (pickerSupported) {
+      void getGrantedDirectory()
+        .then((dir) => {
+          if (!stopped && dir !== null) {
+            localDir = dir;
+          }
+        })
+        .catch(() => undefined);
+    }
     async function refresh(initial: boolean): Promise<void> {
       try {
         const next = await listDirectDownloads();
@@ -90,8 +136,101 @@
     }, 2400);
   }
 
+  function setMode(next: SaveMode): void {
+    mode = next;
+    actionError = null;
+    localError = null;
+  }
+
+  async function pickLocalDirectory(): Promise<LocalDirHandle | null> {
+    if (!pickerSupported || pickingDir) {
+      return null;
+    }
+    pickingDir = true;
+    localError = null;
+    try {
+      const dir = await chooseLocalDirectory();
+      if (dir !== null) {
+        localDir = dir;
+      }
+      return dir;
+    } catch (reason) {
+      localError = `无法选择本机目录：${errorMessage(reason)}`;
+      return null;
+    } finally {
+      pickingDir = false;
+    }
+  }
+
+  async function ensureLocalDirectory(): Promise<LocalDirHandle | null> {
+    if (!pickerSupported) {
+      return null;
+    }
+    if (localDir !== null) {
+      return localDir;
+    }
+    return pickLocalDirectory();
+  }
+
+  function createJob(name: string): LocalJob {
+    jobSeq += 1;
+    const job: LocalJob = {
+      id: jobSeq,
+      name,
+      status: 'downloading',
+      received: 0,
+      total: null,
+    };
+    localJobs = [...localJobs.slice(-7), job];
+    return job;
+  }
+
+  function updateJob(id: number, patch: Partial<LocalJob>): void {
+    localJobs = localJobs.map((job) => (job.id === id ? { ...job, ...patch } : job));
+  }
+
+  function clearLocalJobs(): void {
+    localJobs = [];
+  }
+
+  function cancelLocalTransfer(): void {
+    localController?.abort();
+  }
+
+  async function saveUrlToDirectory(
+    url: string,
+    fileName: string,
+    directory: LocalDirHandle,
+    job: LocalJob,
+    controller: AbortController,
+  ): Promise<void> {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) {
+      throw new Error(await responseErrorText(response));
+    }
+    const saved = await saveResponseToDirectory(
+      directory,
+      fileName,
+      response,
+      (received, total) => {
+        updateJob(job.id, { received, total });
+      },
+      controller.signal,
+    );
+    updateJob(job.id, {
+      status: 'done',
+      name: saved.name,
+      received: saved.bytes,
+      total: saved.bytes,
+    });
+  }
+
   async function submit(event: SubmitEvent): Promise<void> {
     event.preventDefault();
+    if (mode === 'local') {
+      await submitLocal();
+      return;
+    }
     const text = input.trim();
     if (text === '' || adding || netdisk !== null) {
       return;
@@ -111,6 +250,177 @@
       actionError = errorMessage(reason);
     } finally {
       adding = false;
+    }
+  }
+
+  async function submitLocal(): Promise<void> {
+    const text = input.trim();
+    if (text === '' || localBusy || netdisk !== null) {
+      return;
+    }
+    if (inputKind === 'text') {
+      localError = '请输入下载链接：http(s)://、ftp:// 或 thunder://。';
+      return;
+    }
+    const directory = pickerSupported ? await ensureLocalDirectory() : null;
+    if (pickerSupported && directory === null) {
+      if (localError === null) {
+        localError = '请先选择本机保存目录。';
+      }
+      return;
+    }
+    localBusy = true;
+    localError = null;
+    actionError = null;
+    const failures: string[] = [];
+    let savedCount = 0;
+    try {
+      const resolved = await resolveDirectLinks(text);
+      if (resolved.items.length === 0) {
+        localError =
+          resolved.errors[0]?.error ??
+          (resolved.netdisk.length > 0
+            ? '百度/夸克网盘链接只识别分享信息，请打开网盘页面保存。'
+            : '未识别到可下载的链接。');
+        return;
+      }
+      let stopped = false;
+      for (const item of resolved.items) {
+        if (stopped) {
+          break;
+        }
+        if (!/^https?:\/\//i.test(item.resolved) && !/^ftp:\/\//i.test(item.resolved)) {
+          failures.push(
+            `${item.title || item.resolved}：浏览器无法直接下载 ${item.protocol} 链接，请先“下载到服务器”再点任务上的“保存到本机”`,
+          );
+          continue;
+        }
+        const fallback = sanitizeFilename(item.title || 'download.bin');
+        const name = filenameFromUrl(item.resolved, fallback);
+        const job = createJob(name);
+        const controller = new AbortController();
+        localController = controller;
+        try {
+          if (directory !== null) {
+            await saveUrlToDirectory(
+              directProxyUrl(item.resolved, name),
+              name,
+              directory,
+              job,
+              controller,
+            );
+          } else {
+            triggerBrowserDownload(directProxyUrl(item.resolved, name), name);
+            updateJob(job.id, { status: 'done' });
+          }
+          savedCount += 1;
+        } catch (reason) {
+          if (isAbortError(reason) || controller.signal.aborted) {
+            updateJob(job.id, { status: 'cancelled' });
+            stopped = true;
+          } else {
+            const message = errorMessage(reason);
+            updateJob(job.id, { status: 'error', error: message });
+            failures.push(`${job.name}：${message}`);
+          }
+        } finally {
+          localController = null;
+        }
+      }
+      for (const item of resolved.errors) {
+        failures.push(`${item.link}：${item.error}`);
+      }
+      if (resolved.netdisk.length > 0) {
+        failures.push('百度/夸克网盘链接只识别分享信息，不直接下载。');
+      }
+      if (failures.length > 0) {
+        localError = failures.slice(0, 3).join('；');
+      }
+      if (savedCount > 0) {
+        input = '';
+        flash(
+          directory !== null
+            ? `已保存 ${String(savedCount)} 个文件到本机：${directory.name}`
+            : `已交给浏览器下载 ${String(savedCount)} 个文件`,
+        );
+      }
+    } catch (reason) {
+      localError = errorMessage(reason);
+    } finally {
+      localBusy = false;
+      localController = null;
+    }
+  }
+
+  async function saveTaskLocal(task: DirectTask): Promise<void> {
+    if (task.files.length === 0 || localBusy) {
+      return;
+    }
+    let directory: LocalDirHandle | null = null;
+    if (pickerSupported) {
+      directory = await ensureLocalDirectory();
+      if (directory === null) {
+        if (localError === null) {
+          localError = '请先选择本机保存目录。';
+        }
+        return;
+      }
+    }
+    if (directory === null) {
+      task.files.forEach((file, index) => {
+        setTimeout(
+          () => triggerBrowserDownload(directFileUrl(task.id, index), file.name),
+          index * 300,
+        );
+      });
+      flash(`已交给浏览器下载 ${String(task.files.length)} 个文件`);
+      return;
+    }
+    localBusy = true;
+    localError = null;
+    actionError = null;
+    const failures: string[] = [];
+    let saved = 0;
+    try {
+      for (let index = 0; index < task.files.length; index += 1) {
+        const file = task.files[index];
+        if (!file) {
+          continue;
+        }
+        const name = sanitizeFilename(file.name || filenameFromUrl(task.resolved, 'download.bin'));
+        const job = createJob(name);
+        const controller = new AbortController();
+        localController = controller;
+        try {
+          await saveUrlToDirectory(
+            directFileUrl(task.id, index),
+            name,
+            directory,
+            job,
+            controller,
+          );
+          saved += 1;
+        } catch (reason) {
+          if (isAbortError(reason) || controller.signal.aborted) {
+            updateJob(job.id, { status: 'cancelled' });
+            break;
+          }
+          const message = errorMessage(reason);
+          updateJob(job.id, { status: 'error', error: message });
+          failures.push(`${job.name}：${message}`);
+        } finally {
+          localController = null;
+        }
+      }
+      if (saved > 0) {
+        flash(`已保存 ${String(saved)} 个文件到本机：${directory.name}`);
+      }
+      if (failures.length > 0) {
+        localError = failures.slice(0, 3).join('；');
+      }
+    } finally {
+      localBusy = false;
+      localController = null;
     }
   }
 
@@ -203,19 +513,82 @@
     {/if}
   </header>
 
+  <div class="save-mode" role="tablist" aria-label="保存位置">
+    <button
+      type="button"
+      role="tab"
+      class:active={mode === 'server'}
+      aria-selected={mode === 'server'}
+      onclick={() => setMode('server')}
+    >
+      <Icon name="download-simple" size="0.95rem" />
+      下载到服务器
+    </button>
+    <button
+      type="button"
+      role="tab"
+      class:active={mode === 'local'}
+      aria-selected={mode === 'local'}
+      onclick={() => setMode('local')}
+    >
+      <Icon name="folder-open" size="0.95rem" />
+      保存到本机
+    </button>
+  </div>
+
+  {#if mode === 'local'}
+    <div class="local-bar">
+      {#if !pickerSupported}
+        <span class="local-hint">
+          <Icon name="warning-circle" size="0.95rem" />
+          当前连接无法选择任意目录（需 HTTPS + Chrome/Edge 桌面版），将交给浏览器默认下载；可在浏览器设置中开启“每次下载前询问保存位置”。
+        </span>
+      {:else if localDir !== null}
+        <span class="local-dir">
+          <Icon name="folder-open" size="1rem" />
+          保存到本机文件夹：<strong title={localDir.name}>{localDir.name}</strong>
+        </span>
+        <button
+          type="button"
+          class="pill-btn ghost"
+          onclick={() => void pickLocalDirectory()}
+          disabled={pickingDir || localBusy}
+        >
+          {pickingDir ? '选择中…' : '更换目录'}
+        </button>
+      {:else}
+        <span class="local-hint">
+          <Icon name="folder-plus" size="0.95rem" />
+          选择一个本机文件夹，下载内容会直接流式保存到该目录，不占服务器磁盘。
+        </span>
+        <button
+          type="button"
+          class="pill-btn"
+          onclick={() => void pickLocalDirectory()}
+          disabled={pickingDir || localBusy}
+        >
+          <Icon name="folder-open" size="0.9rem" />
+          {pickingDir ? '选择中…' : '选择本机目录'}
+        </button>
+      {/if}
+    </div>
+  {/if}
+
   <form class="add-form" onsubmit={submit}>
     <span class="lead" aria-hidden="true">
-      <Icon name="download-simple" size="1.25rem" />
+      <Icon name={mode === 'local' ? 'folder-open' : 'download-simple'} size="1.25rem" />
     </span>
     <input
       type="text"
       bind:value={input}
-      placeholder="粘贴 thunder://、magnet:、http(s)://、ftp:// 或 百度/夸克 分享链接"
+      placeholder={mode === 'local'
+        ? '粘贴 http(s)://、ftp:// 或 thunder:// 直链，直接保存到本机'
+        : '粘贴 thunder://、magnet:、http(s)://、ftp:// 或 百度/夸克 分享链接'}
       aria-label="直链下载或网盘分享链接"
       autocomplete="off"
       spellcheck="false"
     />
-    {#if extraDirs.length > 0}
+    {#if mode === 'server' && extraDirs.length > 0}
       <select
         class="dir-select"
         bind:value={targetDir}
@@ -228,17 +601,35 @@
         {/each}
       </select>
     {/if}
-    <button type="submit" disabled={adding || input.trim() === '' || netdisk !== null}>
-      <Icon name="arrow-down" size="1rem" />
-      {adding ? '添加中…' : netdisk !== null ? '网盘链接' : '下载'}
+    <button
+      type="submit"
+      disabled={input.trim() === '' || netdisk !== null || (mode === 'local' ? localBusy : adding)}
+    >
+      <Icon name={mode === 'local' ? 'folder-open' : 'arrow-down'} size="1rem" />
+      {mode === 'local'
+        ? localBusy
+          ? '保存中…'
+          : '保存到本机'
+        : adding
+          ? '添加中…'
+          : netdisk !== null
+            ? '网盘链接'
+            : '下载'}
     </button>
   </form>
 
-  <p class="supported">
-    支持：迅雷 <code>thunder://</code> · 磁力 <code>magnet:</code> · HTTP/FTP 直链 · 百度网盘 /
-    夸克网盘链接识别
-    <span class="muted">（ed2k 暂不支持）</span>
-  </p>
+  {#if mode === 'local'}
+    <p class="supported">
+      浏览器直接保存 <code>http(s)://</code> / <code>ftp://</code> / <code>thunder://</code> 直链到本机；
+      磁力 / 种子请先“下载到服务器”，完成后点任务上的“保存到本机”。
+    </p>
+  {:else}
+    <p class="supported">
+      支持：迅雷 <code>thunder://</code> · 磁力 <code>magnet:</code> · HTTP/FTP 直链 · 百度网盘 /
+      夸克网盘链接识别
+      <span class="muted">（ed2k 暂不支持）</span>
+    </p>
+  {/if}
 
   {#if netdisk !== null}
     <NetdiskCard link={netdisk} />
@@ -256,6 +647,66 @@
       <Icon name="warning-circle" size="0.95rem" />
       {actionError}
     </p>
+  {/if}
+
+  {#if localError !== null}
+    <p class="alert" role="alert">
+      <Icon name="warning-circle" size="0.95rem" />
+      {localError}
+    </p>
+  {/if}
+
+  {#if localJobs.length > 0}
+    <ul class="local-jobs" aria-label="本机保存进度">
+      {#each localJobs as job (job.id)}
+        {@const pct = job.total !== null && job.total > 0 ? Math.min(100, Math.round((job.received / job.total) * 100)) : null}
+        <li class="local-job {job.status}">
+          <div class="job-head">
+            <span class="job-name" title={job.name}>{job.name}</span>
+            <span class="job-status">
+              {job.status === 'downloading'
+                ? '正在保存到本机…'
+                : job.status === 'done'
+                  ? '已保存'
+                  : job.status === 'cancelled'
+                    ? '已取消'
+                    : '失败'}
+            </span>
+            {#if job.status === 'downloading'}
+              <button
+                type="button"
+                class="icon-btn danger"
+                title="取消保存"
+                aria-label={`取消 ${job.name}`}
+                onclick={cancelLocalTransfer}
+              >
+                <Icon name="x" size="0.85rem" />
+              </button>
+            {/if}
+          </div>
+          {#if job.status === 'downloading'}
+            <div class="progress" class:indeterminate={pct === null}>
+              <span style="width: {pct === null ? 30 : pct}%"></span>
+            </div>
+            <span class="job-size">
+              {job.total !== null
+                ? `${formatBytes(job.received)} / ${formatBytes(job.total)}${pct !== null ? ` · ${String(pct)}%` : ''}`
+                : formatBytes(job.received)}
+            </span>
+          {:else if job.status === 'error' && job.error}
+            <p class="task-error" role="alert">
+              <Icon name="warning-circle" size="0.9rem" />
+              {job.error}
+            </p>
+          {/if}
+        </li>
+      {/each}
+      {#if !localBusy}
+        <li class="jobs-foot">
+          <button type="button" class="link-btn" onclick={clearLocalJobs}>清空记录</button>
+        </li>
+      {/if}
+    </ul>
   {/if}
 
   {#if loaded && loadError !== null && listing === null}
@@ -378,10 +829,24 @@
                 {#if task.status === 'complete' && task.files.length > 0}
                   <span class="files" title={fileSummary(task)}>{fileSummary(task)}</span>
                 {/if}
-                <button type="button" class="link-btn" onclick={() => void copySource(task)}>
-                  <Icon name={copiedId === task.id ? 'check' : 'copy'} size="0.82rem" />
-                  {copiedId === task.id ? '已复制' : '复制源链接'}
-                </button>
+                <span class="foot-actions">
+                  {#if task.status === 'complete' && task.files.length > 0}
+                    <button
+                      type="button"
+                      class="link-btn save-local"
+                      title="保存到本机（使用已选目录或浏览器下载）"
+                      disabled={localBusy}
+                      onclick={() => void saveTaskLocal(task)}
+                    >
+                      <Icon name="download-simple" size="0.82rem" />
+                      {task.files.length > 1 ? `保存到本机（${String(task.files.length)} 个）` : '保存到本机'}
+                    </button>
+                  {/if}
+                  <button type="button" class="link-btn" onclick={() => void copySource(task)}>
+                    <Icon name={copiedId === task.id ? 'check' : 'copy'} size="0.82rem" />
+                    {copiedId === task.id ? '已复制' : '复制源链接'}
+                  </button>
+                </span>
               </div>
             </div>
           </li>
@@ -537,6 +1002,179 @@
       max-width: none;
       margin: 0 0.35rem 0.35rem;
     }
+  }
+
+  .save-mode {
+    display: inline-flex;
+    align-self: start;
+    gap: 0.25rem;
+    width: fit-content;
+    max-width: 100%;
+    padding: 0.28rem;
+    border: 1px solid rgb(255 255 255 / 10%);
+    border-radius: 999px;
+    background: rgb(9 17 36 / 62%);
+    backdrop-filter: blur(18px) saturate(140%);
+  }
+
+  .save-mode button {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.5rem 0.95rem;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition:
+      color 0.18s ease,
+      background 0.18s ease;
+  }
+
+  .save-mode button:hover {
+    color: var(--text);
+  }
+
+  .save-mode button.active {
+    background: linear-gradient(135deg, rgb(94 234 212 / 26%), rgb(56 189 248 / 22%));
+    color: #ccfbf1;
+    box-shadow: inset 0 0 0 1px rgb(153 246 228 / 32%);
+  }
+
+  .local-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem 0.8rem;
+    width: min(58rem, 100%);
+    box-sizing: border-box;
+    padding: 0.65rem 0.9rem;
+    border: 1px solid rgb(255 255 255 / 10%);
+    border-radius: 1.1rem;
+    background: linear-gradient(150deg, rgb(26 44 82 / 42%), rgb(8 15 34 / 55%));
+    color: var(--text-muted);
+    font-size: 0.8rem;
+  }
+
+  .local-hint,
+  .local-dir {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    min-width: 0;
+    line-height: 1.5;
+  }
+
+  .local-dir strong {
+    overflow: hidden;
+    max-width: 18rem;
+    color: #ccfbf1;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pill-btn {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.5rem 0.95rem;
+    border: none;
+    border-radius: 999px;
+    background: linear-gradient(135deg, #99f6e4, #38bdf8);
+    color: #03161c;
+    font: inherit;
+    font-size: 0.8rem;
+    font-weight: 700;
+    cursor: pointer;
+    box-shadow: 0 8px 22px -8px rgb(56 189 248 / 55%);
+  }
+
+  .pill-btn.ghost {
+    border: 1px solid rgb(153 246 228 / 28%);
+    background: rgb(94 234 212 / 10%);
+    color: #ccfbf1;
+    box-shadow: none;
+  }
+
+  .pill-btn:disabled {
+    cursor: default;
+    opacity: 0.5;
+  }
+
+  .local-jobs {
+    display: grid;
+    gap: 0.45rem;
+    width: min(58rem, 100%);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .local-job {
+    display: grid;
+    gap: 0.35rem;
+    padding: 0.65rem 0.85rem;
+    border: 1px solid rgb(226 232 240 / 10%);
+    border-radius: 0.95rem;
+    background: rgb(13 21 38 / 48%);
+    backdrop-filter: blur(18px) saturate(140%);
+  }
+
+  .local-job.done {
+    border-color: rgb(94 234 212 / 24%);
+  }
+
+  .local-job.error {
+    border-color: rgb(251 113 133 / 26%);
+  }
+
+  .job-head {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    min-width: 0;
+  }
+
+  .job-name {
+    overflow: hidden;
+    flex: 1;
+    color: var(--text);
+    font-size: 0.82rem;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .job-status {
+    flex: none;
+    color: var(--text-muted);
+    font-size: 0.72rem;
+  }
+
+  .local-job.done .job-status {
+    color: #99f6e4;
+  }
+
+  .local-job.error .job-status {
+    color: #fda4af;
+  }
+
+  .job-size {
+    color: var(--text-muted);
+    font-size: 0.72rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .jobs-foot {
+    display: flex;
+    justify-content: flex-end;
   }
 
   .supported {
@@ -887,11 +1525,18 @@
     white-space: nowrap;
   }
 
+  .foot-actions {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 0.75rem;
+    margin-left: auto;
+  }
+
   .link-btn {
     display: inline-flex;
     align-items: center;
     gap: 0.25rem;
-    margin-left: auto;
     padding: 0;
     border: none;
     background: none;
@@ -901,7 +1546,16 @@
     cursor: pointer;
   }
 
-  .link-btn:hover {
+  .link-btn:disabled {
+    cursor: default;
+    opacity: 0.45;
+  }
+
+  .link-btn.save-local {
+    color: #99f6e4;
+  }
+
+  .link-btn:hover:not(:disabled) {
     color: #99f6e4;
   }
 

@@ -17,7 +17,10 @@ RUN chmod 755 /opt/torrentplayer/gateway.py /opt/torrentplayer/entrypoint-web.sh
 ENV TORRENTPLAYER_WEB_ADDR=127.0.0.1:8788 \
     TORRENTPLAYER_GATEWAY_ADDR=0.0.0.0:8787 \
     DIRECT_DOWNLOAD_DIR=/data/direct \
-    AURORA_ALLOWED_DOWNLOAD_DIRS=
+    AURORA_ALLOWED_DOWNLOAD_DIRS= \
+    AURORA_HTTPS_ADDR= \
+    AURORA_HTTPS_CERT= \
+    AURORA_HTTPS_KEY=
 
 EXPOSE 8787
 USER torrentplayer
