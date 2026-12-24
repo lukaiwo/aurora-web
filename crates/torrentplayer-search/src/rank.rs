@@ -526,7 +526,7 @@ mod tests {
     fn audio_can_be_the_best_pick_but_ebooks_never_are() {
         let audiobook = "Feynman Richard - Feynman Lectures on Physics [1961, MP3, 64 kbps, ENG]";
         let mut audio = candidate(1, audiobook, Some(11), GIB);
-        audio.category = Some("Аудиокниги".into());
+        audio.category = Some("Audiobooks".into());
         let r = ranked(vec![audio], "feynman lectures physics");
         assert!(r[0].best_pick, "{}", r[0].reason);
         assert!(r[0].reason.contains("audio"), "{}", r[0].reason);

@@ -505,8 +505,6 @@ fn audio_only(words: &Words) -> bool {
         "kbps",
         "audiobook",
         "audiobooks",
-        "аудиокнига",
-        "аудиокниги",
     ]) || words.pair("audio", "book")
         || words.0.iter().any(|w| {
             w.strip_suffix("kbps")
@@ -700,7 +698,7 @@ mod tests {
         let k = |title: &str, cat: Option<&str>| Quality::parse(title, cat, None).kind;
         // Seen as the best pick for "feynman lectures physics" (October 2026).
         let feynman = "Feynman Richard / Feynman Richard - Feynman Lectures on Physics /                        Feynman lectures on physics [1961, MP3, 64 kbps, ENG]";
-        assert_eq!(k(feynman, Some("Аудиокниги")), ContentKind::Audio);
+        assert_eq!(k(feynman, Some("Audiobooks")), ContentKind::Audio);
         assert_eq!(
             k(feynman, Some("Movies")),
             ContentKind::Audio,
