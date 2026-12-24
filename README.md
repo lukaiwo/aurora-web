@@ -39,40 +39,299 @@ docker run -d --name aurora-web --restart unless-stopped \
 
 ## Automation API / 自动化 API
 
-Batch-create download queue entries from scripts or CI. Send `Authorization: Bearer <AURORA_API_TOKEN>` (or `X-API-Token`); when the token is empty only loopback clients are accepted. 脚本 / CI 批量创建下载队列：
+Base URL `http://<host>:8787`, JSON UTF-8 in and out. Scripts and CI can batch-create download queue entries, inspect progress and control tasks. 脚本 / CI 可批量创建下载队列、查询进度、控制任务。
+
+### Authentication / 鉴权
+
+- Send `Authorization: Bearer <AURORA_API_TOKEN>` (or `X-API-Token: <token>`). 请求头二选一。
+- `AURORA_API_TOKEN` comes from the container environment (falls back to `TORRENTPLAYER_WEB_TOKEN` if unset). When both are empty, only loopback clients (`127.0.0.1` / `::1`) may use the API; remote callers receive `403`. 两个 token 都为空时仅允许本机回环访问，远程返回 403。
+- `GET /healthz` and the bundled UI endpoints `/api/direct/*` do not require the API token. `/healthz` 与页面自用的 `/api/direct/*` 不需要 token。
+- `POST` bodies must be JSON objects up to 1 MiB. 请求体须为 JSON 对象，上限 1 MiB。
+
+### Errors / 错误响应
+
+All errors return `{"error": "<message>"}` with an HTTP status: 失败统一返回 `{"error": "..."}`。
+
+| Status | Meaning / 含义 |
+| --- | --- |
+| `400` | Invalid JSON, missing/empty `id`/`ids`/links, unreadable link, `ed2k://` or unsupported action / 参数或链接无效 |
+| `401` | Missing or wrong token / 缺少或错误的 token |
+| `403` | Remote caller while no API token is configured / 未配置 token 时远程调用 |
+| `404` | Unknown task id or endpoint / 任务或接口不存在 |
+| `405` | Wrong HTTP method / 方法不允许 |
+| `500` | Local filesystem or unexpected gateway error / 网关本地错误 |
+| `502` | aria2 RPC rejected the request / aria2 RPC 报错 |
+| `503` | aria2c is missing or unreachable / aria2 不可用 |
+
+### Endpoint summary / 接口总览
+
+| Method & path | Auth | Body / query | Returns |
+| --- | --- | --- | --- |
+| `GET /healthz` | — | — | `{ ok, service, version, aria2Ready, tasks, active, uptime }` |
+| `GET /api/downloads` | Bearer | `?status=active,waiting` (optional) | `{ tasks, counts, baseDir, aria2Ready, aria2Error }` |
+| `POST /api/downloads/batch` | Bearer | `{"text": "..."}` or `{"links": [...]}` / `{"items": [...]}` | `{ added, duplicates, netdisk, errors, results, tasks }` |
+| `POST /api/downloads/add` | Bearer | same as batch | batch result plus `task` when exactly one new task was created |
+| `POST /api/downloads/pause` | Bearer | `{"id": "..."}` or `{"ids": [...]}` | single `{ ok, task }` or batch `{ ok, count, results }` |
+| `POST /api/downloads/resume` | Bearer | `{"id": "..."}` or `{"ids": [...]}` | single `{ ok, task }` or batch `{ ok, count, results }` |
+| `POST /api/downloads/remove` | Bearer | `{"id": "..."}` or `{"ids": [...]}` | single `{ ok }` or batch `{ ok, count, results }` |
+
+### GET /healthz
+
+No authentication. Used by the container healthcheck. 容器健康检查。
+
+```json
+{
+  "ok": true,
+  "service": "aurora-gateway",
+  "version": "1.0",
+  "aria2Ready": true,
+  "tasks": 2,
+  "active": 1,
+  "uptime": 3600
+}
+```
+
+| Field | Type | Meaning / 含义 |
+| --- | --- | --- |
+| `ok` | bool | Gateway HTTP server is up / 网关在线 |
+| `aria2Ready` | bool | aria2c process is running / aria2 进程存活 |
+| `tasks` | int | Total persisted tasks / 任务总数 |
+| `active` | int | Tasks currently downloading / 下载中数量 |
+| `uptime` | int | Seconds since the gateway started / 网关运行秒数 |
+
+### GET /api/downloads
+
+Query parameter `status` filters by comma-separated task statuses (`waiting`, `active`, `paused`, `complete`, `error`). 支持 `?status=active,waiting` 过滤。
+
+```json
+{
+  "tasks": [
+    {
+      "id": "7872a8635393",
+      "source": "thunder://QUFodHRwczovL21pcnJvcnMudHVuYS50c2luZ2h1YS5lZHUuY24v...",
+      "kind": "thunder",
+      "protocol": "http",
+      "resolved": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/ls-lR.gz",
+      "title": "ls-lR.gz",
+      "status": "active",
+      "gid": "96b307aa35451c74",
+      "totalLength": 41143708,
+      "completedLength": 5324800,
+      "downloadSpeed": 4115393,
+      "connections": 8,
+      "error": null,
+      "dir": "/data/direct/7872a8635393",
+      "files": [
+        { "path": "7872a8635393/ls-lR.gz", "name": "ls-lR.gz", "length": 41143708, "completedLength": 2097152 }
+      ],
+      "createdAt": 1798094491358
+    }
+  ],
+  "counts": { "active": 1, "complete": 1 },
+  "baseDir": "/data/direct",
+  "aria2Ready": true,
+  "aria2Error": null
+}
+```
+
+`DownloadTask` fields / 任务字段:
+
+| Field | Type | Meaning / 含义 |
+| --- | --- | --- |
+| `id` | string | 12-char task id used by pause/resume/remove |
+| `source` | string | Original input (`thunder://...`, magnet or URL) / 原始输入 |
+| `kind` | string | Input kind: `thunder` \| `magnet` \| `http` \| `ftp` |
+| `protocol` | string | Resolved protocol: `magnet` \| `http` \| `ftp` |
+| `resolved` | string | Real URL / magnet sent to aria2 (thunder decoded) / 解码后的实际地址 |
+| `title` | string | Display name / 显示名称 |
+| `status` | string | `waiting` \| `active` \| `paused` \| `complete` \| `error` |
+| `gid` | string | aria2 GID / aria2 任务标识 |
+| `totalLength` / `completedLength` | int | Bytes total / done / 总字节数与已完成字节数 |
+| `downloadSpeed` | int | Bytes per second / 当前速度 |
+| `connections` | int | Peer / HTTP connections / 连接数 |
+| `error` | string \| null | Friendly failure message / 失败原因 |
+| `dir` | string | Server-side folder for this task / 服务端保存目录 |
+| `files` | array | `{ path, name, length, completedLength }` entries / 文件列表 |
+| `createdAt` | int | Creation time, Unix milliseconds / 创建时间戳（毫秒） |
+
+### POST /api/downloads/batch
+
+Accepts any combination of these body fields (all optional, at least one required). 以下字段可任意组合，至少传一个：
+
+| Field | Type | Notes / 说明 |
+| --- | --- | --- |
+| `text` | string | Newline-separated links or share texts; each line is parsed independently / 多行文本，逐行解析 |
+| `links` | string[] | Each entry may be a link or a share text / 链接或分享文本数组 |
+| `items` | array | Entries may be strings or objects with `link` / `url` / `source` / `text` |
+| `link` | string | Single link convenience field / 单条链接快捷字段 |
+
+Parsing rules / 解析规则:
+- A line containing a 百度网盘 or 夸克网盘 share link is returned in `netdisk` with its extraction code and is **not** queued. 百度/夸克分享只识别（链接 + 提取码），不入队。
+- Other lines are scanned for `thunder://`, `magnet:?`, `ed2k://`, `http(s)://`, `ftp://` tokens; punctuation around them is trimmed. 其余文本提取链接。
+- `thunder://` is decoded to its real URL / magnet. 迅雷链接解码真实地址。
+- `ed2k://` and lines without any link are reported under `errors` (per-item, the request still succeeds). ed2k 与无链接行逐条报错，请求仍返回 200。
+- Duplicates (same magnet `btih` or same resolved URL while `waiting` / `active` / `paused`) are reported as `duplicate` without creating a new task. 重复任务返回 duplicate。
+
+Request examples / 请求示例:
 
 ```bash
-# Batch queue: newline text or links array; detects magnet / 迅雷 thunder:// / http(s) / ftp
-# and recognises 百度网盘 / 夸克网盘 share text (returned with link + extraction code, not queued).
 curl -X POST http://<host>:8787/api/downloads/batch \
   -H "Authorization: Bearer $AURORA_API_TOKEN" -H "Content-Type: application/json" \
-  -d '{"text":"magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel\nthunder://QUFodHRwczovL21pcnJvcnMudHVuYS50c2luZ2h1YS5lZHUuY24vdWJ1bnR1L2xzLWxSLmd6Wlo=\nhttps://pan.baidu.com/s/1AbCdEfGhIjKlMnOpQrStUv 提取码: 8x8x"}'
+  -d '{"text":"magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel\nthunder://QUFodHRwczovL21pcnJvcnMudHVuYS50c2luZ2h1YS5lZHUuY24vdWJ1bnR1L2xzLWxSLmd6Wlo=\n链接: https://pan.baidu.com/s/1AbCdEfGhIjKlMnOpQrStUv 提取码: 8x8x"}'
 
-# Array form / 数组形式
 curl -X POST http://<host>:8787/api/downloads/batch \
   -H "Authorization: Bearer $AURORA_API_TOKEN" -H "Content-Type: application/json" \
   -d '{"links":["https://mirrors.tuna.tsinghua.edu.cn/ubuntu/ls-lR.gz"]}'
-
-curl -H "Authorization: Bearer $AURORA_API_TOKEN" http://<host>:8787/api/downloads
-curl -H "Authorization: Bearer $AURORA_API_TOKEN" "http://<host>:8787/api/downloads?status=active,waiting"
-curl -X POST -H "Authorization: Bearer $AURORA_API_TOKEN" -H "Content-Type: application/json" \
-  -d '{"ids":["<task-id>"]}' http://<host>:8787/api/downloads/pause   # resume / remove likewise
-curl http://<host>:8787/healthz
 ```
+
+Response example / 响应示例:
+
+```json
+{
+  "added": 1,
+  "duplicates": 0,
+  "netdisk": [
+    {
+      "status": "netdisk",
+      "kind": "netdisk",
+      "provider": "baidu",
+      "name": "百度网盘",
+      "url": "https://pan.baidu.com/s/1AbCdEfGhIjKlMnOpQrStUv",
+      "code": "8x8x"
+    }
+  ],
+  "errors": [
+    { "status": "error", "link": "ed2k://|file|a|1|abc|", "error": "暂不支持 ed2k 电驴链接（aria2 不支持该协议）。请改用 magnet 或 http(s) 直链。" }
+  ],
+  "results": [
+    { "status": "added", "link": "magnet:?xt=urn:btih:08ada5a7...", "task": { "id": "4c603091a135", "status": "waiting" } },
+    { "status": "netdisk", "kind": "netdisk", "provider": "baidu", "name": "百度网盘", "url": "https://pan.baidu.com/s/1AbCdEfGhIjKlMnOpQrStUv", "code": "8x8x" },
+    { "status": "error", "link": "ed2k://|file|a|1|abc|", "error": "暂不支持 ed2k 电驴链接（aria2 不支持该协议）。请改用 magnet 或 http(s) 直链。" }
+  ],
+  "tasks": [ { "id": "4c603091a135", "title": "Sintel", "status": "waiting" } ]
+}
+```
+
+`results[].status` values / 结果状态:
+
+| Status | Meaning / 含义 |
+| --- | --- |
+| `added` | New task queued, `task` is the created DownloadTask / 已新建任务 |
+| `duplicate` | Same link already `waiting` / `active` / `paused`, `task` is the existing one / 已存在 |
+| `netdisk` | Share link recognised; fields `provider`, `name`, `url`, `code` / 网盘已识别未入队 |
+| `error` | This item failed; see `error` / 该条失败 |
+
+`tasks` contains the current task list when at least one task was added or deduplicated, otherwise `[]`. 有新增或重复任务时返回当前任务列表，否则为空数组。
+
+### POST /api/downloads/add
+
+Same request body as `/api/downloads/batch`. The response is the same batch object, with an extra top-level `task` when exactly one **new** task was created (not present for duplicates, netdisk links or errors). 与 batch 相同；仅新建恰好一个任务时额外返回顶层 `task`。
+
+```bash
+curl -X POST http://<host>:8787/api/downloads/add \
+  -H "Authorization: Bearer $AURORA_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"link":"https://mirrors.tuna.tsinghua.edu.cn/ubuntu/ls-lR.gz"}'
+```
+
+### POST /api/downloads/pause | resume | remove
+
+Single task / 单任务请求:
+
+```bash
+curl -X POST http://<host>:8787/api/downloads/pause \
+  -H "Authorization: Bearer $AURORA_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"id":"4c603091a135"}'
+# -> {"ok": true, "task": { ... }}     (remove returns {"ok": true})
+```
+
+Batch / 批量请求:
+
+```bash
+curl -X POST http://<host>:8787/api/downloads/remove \
+  -H "Authorization: Bearer $AURORA_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"ids":["4c603091a135","7872a8635393"]}'
+```
+
+```json
+{
+  "ok": true,
+  "count": 2,
+  "results": [
+    { "id": "4c603091a135", "ok": true },
+    { "id": "7872a8635393", "ok": false, "error": "任务不存在。" }
+  ]
+}
+```
+
+- `pause` on a `complete` / `error` task returns `400` for single mode or `ok: false` in batch mode. 已完成/失败任务不能暂停。
+- `resume` unpauses a task and returns it to `waiting` / `active`. 继续任务。
+- `remove` deletes the task record and aria2 entry; downloaded files on disk are left untouched. 移除任务不删除已下载文件。
+- Batch `ok` is `true` only when every id succeeded; per-id results are always in `results`. 批量接口逐条返回结果，`ok` 仅在全部成功时为 true。
+
+### Python example / Python 示例
+
+```python
+import json, os, urllib.request
+
+BASE = os.environ.get("AURORA_API_URL", "http://127.0.0.1:8787")
+TOKEN = os.environ["AURORA_API_TOKEN"]
+
+def api(method, path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
+    req = urllib.request.Request(BASE + path, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode())
+
+result = api("POST", "/api/downloads/batch", {
+    "text": "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel\n"
+            "https://pan.quark.cn/s/0a1b2c3d4e5f 提取码: abcd",
+})
+print(result["added"], [item["url"] for item in result["netdisk"]])
+for item in result["results"]:
+    if item["status"] == "added":
+        print(item["task"]["id"], item["task"]["title"])
+```
+
+### Legacy UI endpoints / 页面自用接口
+
+The bundled frontend calls these without a token; they mirror the older API and stay available for compatibility. 前端页面免 token 调用：
 
 | Method & path | Body | Returns |
 | --- | --- | --- |
-| `GET /api/downloads` | — | `{ tasks, counts, baseDir, aria2Ready, aria2Error }` (`?status=` filter) |
-| `POST /api/downloads/batch` | `{"text": "..."}` or `{"links": [...]}` / `{"items": [...]}` | `{ added, duplicates, netdisk, errors, results, tasks }` |
-| `POST /api/downloads/add` | same as batch | batch result plus `task` when exactly one task was created |
-| `POST /api/downloads/pause` / `resume` / `remove` | `{"id": "..."}` or `{"ids": [...]}` | `{ ok, task? }` or `{ ok, count, results }` |
-| `GET /healthz` | — | `{ ok, service, aria2Ready, tasks, active, uptime }` |
-
-Response notes / 返回说明: `results[].status` is `added`, `duplicate`, `netdisk` or `error`; `errors[]` lists failed lines; `netdisk[]` holds `{provider, name, url, code}` for 百度网盘 / 夸克网盘 shares. 网盘条目只识别不入队。
+| `GET /api/direct/list` | — | `{ tasks, baseDir, aria2Ready, aria2Error }` |
+| `POST /api/direct/add` | `{"link": "..."}` | `{ task }` |
+| `POST /api/direct/pause` / `resume` | `{"id": "..."}` | `{ ok, task }` |
+| `POST /api/direct/remove` | `{"id": "..."}` | `{ ok }` |
 
 ## MCP support / MCP 支持
 
-`deploy/mcp_server.py` is a zero-dependency MCP server over stdio (Python 3.10+). Tools: `add_downloads`, `list_downloads`, `pause_download`, `resume_download`, `remove_download`, `get_status`. Copy `deploy/mcp.example.json` into your MCP client config and set `AURORA_API_URL` + `AURORA_API_TOKEN`:
+`deploy/mcp_server.py` is a zero-dependency MCP server over stdio (Python 3.10+). It speaks JSON-RPC 2.0 with newline-delimited messages (Content-Length framing is also accepted) and implements `initialize`, `tools/list`, `tools/call` and `ping`. Supported protocol versions: `2024-11-05`, `2025-03-26`, `2025-06-18` (echoes the client version when supported). 零依赖 stdio MCP 服务，支持上述协议版本。
+
+### Environment / 环境变量
+
+| Variable | Default | Meaning / 说明 |
+| --- | --- | --- |
+| `AURORA_API_URL` | `http://127.0.0.1:8787` | Gateway base URL / 网关地址 |
+| `AURORA_API_TOKEN` | *(empty)* | Bearer token sent with API calls / 与网关一致的 token |
+| `AURORA_API_TIMEOUT` | `30` | Per-request timeout in seconds / 请求超时秒数 |
+
+### Tools / 工具
+
+| Tool | Arguments | Calls | Returns |
+| --- | --- | --- | --- |
+| `add_downloads` | `links?: string[]`, `text?: string` (at least one) | `POST /api/downloads/batch` | Batch result JSON (`added`, `duplicates`, `netdisk`, `errors`, `results`, `tasks`) |
+| `list_downloads` | `status?: string` (e.g. `"active,waiting"`) | `GET /api/downloads` | `{ tasks, counts, baseDir, aria2Ready, aria2Error }` |
+| `pause_download` | `id?: string` or `ids?: string[]` | `POST /api/downloads/pause` | Single `{ ok, task }` or batch `{ ok, count, results }` |
+| `resume_download` | `id?: string` or `ids?: string[]` | `POST /api/downloads/resume` | Single `{ ok, task }` or batch `{ ok, count, results }` |
+| `remove_download` | `id?: string` or `ids?: string[]` | `POST /api/downloads/remove` | Single `{ ok }` or batch `{ ok, count, results }` |
+| `get_status` | — | `GET /healthz` | Health object |
+
+Tool results wrap the JSON as MCP `content: [{"type":"text","text":"..."}]`. Failures return `isError: true` with text `Error: <message>` (for example an unreachable gateway or a wrong token). 失败时 `isError: true` 并附错误信息。
+
+### Client config / 客户端配置
+
+Copy `deploy/mcp.example.json` into your MCP client config and adjust paths/env. 复制并按需修改：
 
 ```json
 {
@@ -89,7 +348,10 @@ Response notes / 返回说明: `results[].status` is `added`, `duplicate`, `netd
 }
 ```
 
-Example prompt / 示例指令: “把这三个磁力链接加到 Aurora 下载队列” → the model calls `add_downloads` and reports the queued tasks / 模型调用 `add_downloads` 并返回入队结果。
+Example prompts / 示例指令:
+- “把这三个磁力链接加到 Aurora 下载队列” → `add_downloads` with `links` → returns queued tasks and any netdisk/errors.
+- “看看 Aurora 还在下什么” → `list_downloads` with `status: "active"`.
+- “暂停任务 4c603091a135” → `pause_download` with `id`.
 
 ## Download test examples / 下载测试示例
 
