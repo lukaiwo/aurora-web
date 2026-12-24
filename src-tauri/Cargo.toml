@@ -1,0 +1,55 @@
+[package]
+name = "torrentplayer-app"
+description = "Aurora web backend: API, torrent engine, streaming and media tools."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "torrentplayer_app"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "torrentplayer"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+# Thumbnails reach the webview as data: URLs.
+base64.workspace = true
+bytes.workspace = true
+torrentplayer-library.workspace = true
+torrentplayer-net.workspace = true
+torrentplayer-media.workspace = true
+torrentplayer-prioritize.workspace = true
+torrentplayer-search.workspace = true
+torrentplayer-settings.workspace = true
+torrentplayer-stream.workspace = true
+torrentplayer-torrent.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# Runs the FFmpeg sidecar that converts Dolby and DTS audio.
+tokio = { workspace = true, features = ["io-util", "process", "signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ts-rs.workspace = true
+url.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

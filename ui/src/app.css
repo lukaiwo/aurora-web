@@ -1,0 +1,262 @@
+/* Aurora design system: aurora-glass theme */
+
+@font-face {
+  font-family: 'Outfit';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('/fonts/outfit-latin.woff2') format('woff2-variations');
+}
+
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('/fonts/inter-latin.woff2') format('woff2-variations');
+}
+
+:root {
+  --bg: #040816;
+  --bg-deep: #02050f;
+  --surface: #0d1730;
+  --surface-2: #12203f;
+  --text: #edf3ff;
+  --text-muted: #9fb2d6;
+  --text-faint: #7085ad;
+  --accent: #5eead4;
+  --accent-2: #a78bfa;
+  --accent-3: #38bdf8;
+  --accent-4: #f472b6;
+  --accent-ink: #03161c;
+  --danger: #fb7185;
+  --warn: #fbbf24;
+  --ok: #34d399;
+  --grad-primary: linear-gradient(135deg, #5eead4 0%, #38bdf8 52%, #818cf8 100%);
+  --grad-text: linear-gradient(100deg, #99f6e4 0%, #7dd3fc 42%, #c4b5fd 78%, #f0abfc 100%);
+  --glass-bg: linear-gradient(155deg, rgb(38 60 106 / 48%), rgb(10 18 40 / 62%) 55%, rgb(17 28 58 / 52%));
+  --glass-bg-soft: linear-gradient(155deg, rgb(32 52 94 / 36%), rgb(9 16 36 / 50%));
+  --glass-border: linear-gradient(
+    140deg,
+    rgb(255 255 255 / 26%),
+    rgb(94 234 212 / 26%) 28%,
+    rgb(255 255 255 / 5%) 55%,
+    rgb(167 139 250 / 28%)
+  );
+  --glass-shadow:
+    0 26px 64px -22px rgb(1 4 14 / 72%),
+    0 2px 8px rgb(1 4 14 / 24%),
+    inset 0 1px 0 rgb(255 255 255 / 9%);
+  --glass-blur: blur(26px) saturate(155%);
+  --radius-sm: 0.85rem;
+  --radius-md: 1.15rem;
+  --radius-lg: 1.6rem;
+  --radius-xl: 2rem;
+  --font-display: 'Outfit', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+  --font-ui: 'Inter', 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, 'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, monospace;
+
+  color-scheme: dark;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-ui);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+}
+
+body {
+  position: relative;
+  overflow: hidden;
+  background:
+    radial-gradient(58rem 44rem at 6% -8%, rgb(45 212 191 / 34%), transparent 62%),
+    radial-gradient(54rem 46rem at 96% 2%, rgb(139 92 246 / 40%), transparent 64%),
+    radial-gradient(66rem 50rem at 52% 116%, rgb(14 165 233 / 30%), transparent 62%),
+    radial-gradient(42rem 34rem at 82% 76%, rgb(236 72 153 / 16%), transparent 66%),
+    linear-gradient(162deg, #040814 0%, #08112b 46%, #050a1b 100%);
+  background-attachment: fixed;
+}
+
+/* Aurora ribbons drifting behind the glass surfaces. */
+body::before {
+  position: fixed;
+  z-index: 0;
+  inset: -28%;
+  background:
+    radial-gradient(closest-side at 26% 30%, rgb(94 234 212 / 34%), transparent 70%),
+    radial-gradient(closest-side at 72% 58%, rgb(167 139 250 / 38%), transparent 70%),
+    radial-gradient(closest-side at 50% 82%, rgb(56 189 248 / 30%), transparent 70%),
+    radial-gradient(closest-side at 84% 18%, rgb(244 114 182 / 20%), transparent 72%);
+  filter: blur(58px) saturate(125%);
+  pointer-events: none;
+  content: '';
+  animation: aurora-drift 24s ease-in-out infinite alternate;
+  will-change: transform;
+}
+
+/* Fine star-dust grid + vignette for depth. */
+body::after {
+  position: fixed;
+  z-index: 0;
+  inset: 0;
+  background-image: radial-gradient(rgb(255 255 255 / 9%) 1px, transparent 1.2px);
+  background-size: 32px 32px;
+  mask-image: radial-gradient(ellipse 85% 75% at 50% 42%, #000 10%, transparent 78%);
+  pointer-events: none;
+  content: '';
+  opacity: 0.55;
+}
+
+@keyframes aurora-drift {
+  0% {
+    transform: translate3d(-2%, -1%, 0) rotate(0deg) scale(1);
+  }
+  50% {
+    transform: translate3d(2.5%, 1.5%, 0) rotate(5deg) scale(1.07);
+  }
+  100% {
+    transform: translate3d(-1%, 2.5%, 0) rotate(-4deg) scale(1.03);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body::before {
+    animation: none;
+  }
+}
+
+#app {
+  position: relative;
+  z-index: 1;
+  height: 100%;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
+::selection {
+  background: rgb(94 234 212 / 34%);
+  color: #f8fbff;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(148 163 184 / 35%) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 0.6rem;
+  height: 0.6rem;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  border: 0.15rem solid transparent;
+  border-radius: 999px;
+  background: rgb(148 163 184 / 35%);
+  background-clip: content-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgb(94 234 212 / 50%);
+  background-clip: content-box;
+}
+
+/* ---------- Shared Aurora glass primitives ---------- */
+
+.glass {
+  border: 1px solid transparent;
+  background: var(--glass-bg) padding-box, var(--glass-border) border-box;
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+}
+
+.glass-soft {
+  border: 1px solid transparent;
+  background: var(--glass-bg-soft) padding-box, var(--glass-border) border-box;
+  box-shadow: 0 16px 40px -18px rgb(1 4 14 / 60%), inset 0 1px 0 rgb(255 255 255 / 7%);
+  backdrop-filter: blur(20px) saturate(145%);
+  -webkit-backdrop-filter: blur(20px) saturate(145%);
+}
+
+.grad-text {
+  color: transparent;
+  background: var(--grad-text);
+  background-clip: text;
+  -webkit-background-clip: text;
+}
+
+.btn-primary {
+  border: none;
+  background: var(--grad-primary);
+  color: var(--accent-ink);
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow:
+    0 10px 28px -6px rgb(56 189 248 / 55%),
+    inset 0 1px 0 rgb(255 255 255 / 45%);
+  transition:
+    filter 0.18s ease,
+    transform 0.18s ease,
+    box-shadow 0.18s ease;
+}
+
+.btn-primary:hover:not(:disabled) {
+  filter: brightness(1.07) saturate(1.05);
+  transform: translateY(-1px);
+  box-shadow:
+    0 14px 34px -6px rgb(56 189 248 / 65%),
+    inset 0 1px 0 rgb(255 255 255 / 50%);
+}
+
+.btn-primary:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.btn-primary:disabled {
+  cursor: default;
+  opacity: 0.45;
+  filter: saturate(0.6);
+}
+
+.label-caps {
+  color: var(--text-faint);
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+/* Leaf icons that are styled from their own component keep working through class hooks. */
+.caret svg {
+  transition: transform 0.15s ease;
+}
+
+.caret svg.open {
+  transform: rotate(90deg);
+}
+
+.empty-icon {
+  margin-bottom: 0.7rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+  }
+}
