@@ -19,6 +19,7 @@ Aurora 把「找资源 → 下载 / 播放」收进一个页面：搜磁力、�
 
 ```bash
 cd deploy
+cp .env.example .env   # optional: set AURORA_API_TOKEN, TORRENTPLAYER_WEB_TOKEN, ...
 docker compose up -d --build
 # listens on http://<host>:8787/
 ```
@@ -33,7 +34,62 @@ docker run -d --name aurora-web --restart unless-stopped \
 
 - **Data / 数据目录**: `/data` (`config/` settings, `data/` queue & library, `local/downloads/` torrent downloads, `direct/` direct downloads & task records).
 - **Ports / 端口**: 8787 public gateway, 8788 internal backend, 6800 aria2 RPC (loopback only).
-- **Environment / 环境变量**: `TORRENTPLAYER_WEB_TOKEN` (Bearer token for `/api`), `TORRENTPLAYER_ALLOWED_HOSTS` (extra allowed Hosts).
+- **Environment / 环境变量**: `TORRENTPLAYER_WEB_TOKEN` (Bearer token for `/api`), `TORRENTPLAYER_ALLOWED_HOSTS` (extra allowed Hosts), `AURORA_API_TOKEN` (Bearer token for the automation API / MCP; loopback-only when empty). See `deploy/.env.example`.
+- **Container config / 容器配置**: `deploy/docker-compose.yml` ships a service named `aurora-web` with a `/healthz` healthcheck, JSON log rotation (`10m` × 3), `/data` volume and port 8787; `deploy/.env.example` holds the environment template. 含 `/healthz` 健康检查、日志轮转、`/data` 数据卷与 8787 端口映射。
+
+## Automation API / 自动化 API
+
+Batch-create download queue entries from scripts or CI. Send `Authorization: Bearer <AURORA_API_TOKEN>` (or `X-API-Token`); when the token is empty only loopback clients are accepted. 脚本 / CI 批量创建下载队列：
+
+```bash
+# Batch queue: newline text or links array; detects magnet / 迅雷 thunder:// / http(s) / ftp
+# and recognises 百度网盘 / 夸克网盘 share text (returned with link + extraction code, not queued).
+curl -X POST http://<host>:8787/api/downloads/batch \
+  -H "Authorization: Bearer $AURORA_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"text":"magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel\nthunder://QUFodHRwczovL21pcnJvcnMudHVuYS50c2luZ2h1YS5lZHUuY24vdWJ1bnR1L2xzLWxSLmd6Wlo=\nhttps://pan.baidu.com/s/1AbCdEfGhIjKlMnOpQrStUv 提取码: 8x8x"}'
+
+# Array form / 数组形式
+curl -X POST http://<host>:8787/api/downloads/batch \
+  -H "Authorization: Bearer $AURORA_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"links":["https://mirrors.tuna.tsinghua.edu.cn/ubuntu/ls-lR.gz"]}'
+
+curl -H "Authorization: Bearer $AURORA_API_TOKEN" http://<host>:8787/api/downloads
+curl -H "Authorization: Bearer $AURORA_API_TOKEN" "http://<host>:8787/api/downloads?status=active,waiting"
+curl -X POST -H "Authorization: Bearer $AURORA_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"ids":["<task-id>"]}' http://<host>:8787/api/downloads/pause   # resume / remove likewise
+curl http://<host>:8787/healthz
+```
+
+| Method & path | Body | Returns |
+| --- | --- | --- |
+| `GET /api/downloads` | — | `{ tasks, counts, baseDir, aria2Ready, aria2Error }` (`?status=` filter) |
+| `POST /api/downloads/batch` | `{"text": "..."}` or `{"links": [...]}` / `{"items": [...]}` | `{ added, duplicates, netdisk, errors, results, tasks }` |
+| `POST /api/downloads/add` | same as batch | batch result plus `task` when exactly one task was created |
+| `POST /api/downloads/pause` / `resume` / `remove` | `{"id": "..."}` or `{"ids": [...]}` | `{ ok, task? }` or `{ ok, count, results }` |
+| `GET /healthz` | — | `{ ok, service, aria2Ready, tasks, active, uptime }` |
+
+Response notes / 返回说明: `results[].status` is `added`, `duplicate`, `netdisk` or `error`; `errors[]` lists failed lines; `netdisk[]` holds `{provider, name, url, code}` for 百度网盘 / 夸克网盘 shares. 网盘条目只识别不入队。
+
+## MCP support / MCP 支持
+
+`deploy/mcp_server.py` is a zero-dependency MCP server over stdio (Python 3.10+). Tools: `add_downloads`, `list_downloads`, `pause_download`, `resume_download`, `remove_download`, `get_status`. Copy `deploy/mcp.example.json` into your MCP client config and set `AURORA_API_URL` + `AURORA_API_TOKEN`:
+
+```json
+{
+  "mcpServers": {
+    "aurora": {
+      "command": "python3",
+      "args": ["/path/to/aurora-web/deploy/mcp_server.py"],
+      "env": {
+        "AURORA_API_URL": "http://127.0.0.1:8787",
+        "AURORA_API_TOKEN": "same-token-as-deploy-env"
+      }
+    }
+  }
+}
+```
+
+Example prompt / 示例指令: “把这三个磁力链接加到 Aurora 下载队列” → the model calls `add_downloads` and reports the queued tasks / 模型调用 `add_downloads` 并返回入队结果。
 
 ## Download test examples / 下载测试示例
 
@@ -61,7 +117,7 @@ Notes / 说明:
 | `ui/` | Svelte 5 + Vite + TypeScript frontend / 前端 |
 | `src-tauri/` | Rust web backend (axum IPC / SSE / streaming proxy) / Rust Web 后端 |
 | `crates/` | Search engine, torrent swarm, streaming reader, media probe, settings, library / 搜索引擎、种子引擎、流式读取、媒体探测、设置与媒体库 |
-| `deploy/` | Dockerfile, compose, entrypoint and the direct-download gateway `gateway.py` / 部署与下载网关 |
+| `deploy/` | Dockerfile, compose, `.env.example`, entrypoint, gateway `gateway.py` and MCP server `mcp_server.py` / 部署、网关与 MCP |
 | `vendor/` | Locally patched third-party crates (librqbit-dht / tracker-comms / tokio-wireguard) / 第三方补丁依赖 |
 
 ## Development / 开发

@@ -17,3 +17,7 @@ lcov.info
 Thumbs.db
 .idea/
 .vscode/
+
+# Secrets
+.env
+deploy/.env

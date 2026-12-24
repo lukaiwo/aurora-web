@@ -11,7 +11,8 @@ RUN apt-get update \
 
 COPY deploy/gateway.py /opt/torrentplayer/gateway.py
 COPY deploy/entrypoint-web.sh /opt/torrentplayer/entrypoint-web.sh
-RUN chmod 755 /opt/torrentplayer/gateway.py /opt/torrentplayer/entrypoint-web.sh
+COPY deploy/mcp_server.py /opt/torrentplayer/mcp_server.py
+RUN chmod 755 /opt/torrentplayer/gateway.py /opt/torrentplayer/entrypoint-web.sh /opt/torrentplayer/mcp_server.py
 
 ENV TORRENTPLAYER_WEB_ADDR=127.0.0.1:8788 \
     TORRENTPLAYER_GATEWAY_ADDR=0.0.0.0:8787 \

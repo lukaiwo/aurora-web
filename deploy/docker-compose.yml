@@ -1,11 +1,14 @@
-# SPDX-License-Identifier: MIT OR Apache-2.0
-#
 # Aurora web: 极光流媒体工作台（自托管 Web 版）。
-#   docker compose -f deploy/docker-compose.yml up -d --build
+#   cd deploy && cp .env.example .env && docker compose up -d --build
 #
 # Data (settings, queue, library, DHT state, downloads) lives in ./data next to this file;
-# mount a larger or faster disk there if needed. Set TORRENTPLAYER_WEB_TOKEN in the environment
-# (or a .env file next to this file) to require a Bearer token on /api.
+# mount a larger or faster disk there if needed. Copy .env.example to .env to set
+# AURORA_API_TOKEN (automation API + MCP), TORRENTPLAYER_WEB_TOKEN (backend /api) and
+# TORRENTPLAYER_ALLOWED_HOSTS.
+#
+# Automation API: POST http://<host>:8787/api/downloads/batch with
+#   Authorization: Bearer $AURORA_API_TOKEN
+# MCP server (stdio): deploy/mcp_server.py with AURORA_API_URL / AURORA_API_TOKEN.
 
 services:
   aurora-web:
@@ -20,12 +23,30 @@ services:
     environment:
       TORRENTPLAYER_PROFILE_DIR: /data
       TORRENTPLAYER_WEB_DIR: /opt/torrentplayer/ui
-      TORRENTPLAYER_WEB_ADDR: 0.0.0.0:8787
+      TORRENTPLAYER_WEB_ADDR: 127.0.0.1:8788
+      TORRENTPLAYER_GATEWAY_ADDR: 0.0.0.0:8787
+      DIRECT_DOWNLOAD_DIR: /data/direct
+      AURORA_API_TOKEN: ${AURORA_API_TOKEN:-}
       TORRENTPLAYER_WEB_TOKEN: ${TORRENTPLAYER_WEB_TOKEN:-}
       TORRENTPLAYER_ALLOWED_HOSTS: ${TORRENTPLAYER_ALLOWED_HOSTS:-}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - ./data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=3).read()
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     # BitTorrent needs incoming peers to be reachable for good speeds; both TCP and UDP.
     # Comment these out to keep the container fully outbound-only (DHT/trackers still work).
     # ports:

@@ -1,24 +1,33 @@
 #!/usr/bin/env python3
-"""Aurora web gateway: reverse proxy + direct-download manager.
+"""Aurora web gateway: reverse proxy + direct-download manager + automation API.
 
 The Rust server keeps owning the UI, IPC, SSE and the /stream proxy. This gateway sits in
-front of it on the public port and adds `/api/direct/*`:
+front of it on the public port and adds:
 
-  GET  /api/direct/list    -> { tasks, baseDir, aria2Ready, aria2Error }
-  POST /api/direct/add     -> { task }          body {"link": "..."}
-  POST /api/direct/pause   -> { ok: true }      body {"id": "..."}
-  POST /api/direct/resume  -> { ok: true }      body {"id": "..."}
-  POST /api/direct/remove  -> { ok: true }      body {"id": "..."}
+  GET  /healthz              -> { ok, service, aria2Ready, tasks, active, uptime }
+  GET  /api/downloads        -> { tasks, counts, baseDir, aria2Ready, aria2Error }
+  POST /api/downloads/batch  -> { added, duplicates, netdisk, errors, results, tasks }
+       body {"text": "...", "links": ["..."], "items": ["..."]}   (newline / array, mixed)
+  POST /api/downloads/add    -> { task, results, ... }            (same body as batch)
+  POST /api/downloads/pause  -> { ok, results }                   ({"id": "..."} or {"ids": [...]})
+  POST /api/downloads/resume -> { ok, results }
+  POST /api/downloads/remove -> { ok, results }
+  GET  /api/direct/list      -> { tasks, baseDir, aria2Ready, aria2Error }  (UI)
+  POST /api/direct/add|pause|resume|remove                                  (UI)
 
-It manages a local aria2c JSON-RPC process for http(s)/ftp/magnet links (including 迅雷
-thunder:// links decoded to their real URL) and stores completed downloads under
-DIRECT_DOWNLOAD_DIR (default /data/direct). ed2k is reported as unsupported because aria2
-cannot download it. Everything else is proxied byte-for-byte to TORRENTPLAYER_UPSTREAM_PORT.
+`/api/downloads/*` requires `Authorization: Bearer <AURORA_API_TOKEN>` (or `X-API-Token`).
+When `AURORA_API_TOKEN` is unset, only loopback clients (127.0.0.1 / ::1) may call it.
+Direct links (迅雷 thunder:// decoded to their real URL), magnet, http(s) and ftp are queued
+into a local aria2c JSON-RPC process and stored under DIRECT_DOWNLOAD_DIR (default /data/direct).
+Baidu Netdisk / Quark share text is recognised (link + extraction code) and reported back, never
+fetched server-side. ed2k is reported as unsupported because aria2 cannot download it.
+Everything else is proxied byte-for-byte to TORRENTPLAYER_UPSTREAM_PORT.
 """
 
 from __future__ import annotations
 
 import base64
+import hmac
 import http.client
 import json
 import os
@@ -40,6 +49,30 @@ ARIA2_BIN = os.environ.get("ARIA2C_PATH", "aria2c")
 ARIA2_PORT = int(os.environ.get("ARIA2_RPC_PORT", "6800"))
 STATE_FILE = os.path.join(BASE_DIR, "tasks.json")
 MAX_BODY = 1024 * 1024
+API_TOKEN = os.environ.get("AURORA_API_TOKEN") or os.environ.get("TORRENTPLAYER_WEB_TOKEN") or ""
+STARTED_AT = time.time()
+LOOPBACK_HOSTS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+LINK_RE = re.compile(r"(?:thunder://|magnet:\?|ed2k://|https?://|ftp://)[^\s\"'<>]+", re.IGNORECASE)
+TRAILING_PUNCTUATION = "\"'<>)]}>,.;:!?，。；：、）】》"
+NETDISK_PATTERNS = [
+    (
+        "baidu",
+        "百度网盘",
+        re.compile(
+            r"https?://(?:pan|yun)\.baidu\.com/(?:s/[0-9A-Za-z_-]+|share/init\?[^\s，。；：、)\]}]+)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "quark",
+        "夸克网盘",
+        re.compile(r"https?://pan\.quark\.cn/s/[0-9A-Za-z_-]+", re.IGNORECASE),
+    ),
+]
+NETDISK_CODE_RE = re.compile(
+    r"(?:提取码|访问码|提取密码|密码|pwd|code)\s*[:：=]?\s*([0-9A-Za-z]{4})(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
 
 HOP_BY_HOP = {
     "connection",
@@ -181,6 +214,49 @@ def parse_link(raw: str) -> dict:
         "resolved": resolved,
         "title": title,
     }
+
+
+def parse_netdisk_link(text: str) -> dict | None:
+    """Recognises a 百度网盘 / 夸克网盘 share link and its optional extraction code."""
+    value = (text or "").strip()
+    if not value:
+        return None
+    for provider, name, pattern in NETDISK_PATTERNS:
+        match = pattern.search(value)
+        if not match:
+            continue
+        url = match.group(0).rstrip(TRAILING_PUNCTUATION)
+        code = None
+        try:
+            query = parse_qs(urlparse(url).query)
+            for key in ("pwd", "password", "code"):
+                values = query.get(key)
+                if values and re.fullmatch(r"[0-9A-Za-z]{4}", values[0]):
+                    code = values[0]
+                    break
+        except ValueError:
+            pass
+        if code is None:
+            code_match = NETDISK_CODE_RE.search(value)
+            if code_match:
+                code = code_match.group(1)
+        return {"provider": provider, "name": name, "url": url, "code": code}
+    return None
+
+
+def candidate_lines(raw: str) -> list[str]:
+    """Splits one submitted string into non-empty lines (keeping share text intact)."""
+    return [line.strip() for line in (raw or "").replace("\r", "\n").split("\n") if line.strip()]
+
+
+def extract_tokens(line: str) -> list[str]:
+    """Pulls link-like tokens out of a line of free-form text."""
+    tokens = []
+    for match in LINK_RE.finditer(line):
+        token = match.group(0).rstrip(TRAILING_PUNCTUATION)
+        if token:
+            tokens.append(token)
+    return tokens
 
 
 def dedupe_key(protocol: str, resolved: str) -> str:
@@ -511,8 +587,9 @@ def add_download(raw_link: str) -> dict:
                 same_key == key
                 and existing.get("status") in ("waiting", "active", "paused")
             ):
-                existing["duplicate"] = True
-                return dict(existing)
+                duplicate = dict(existing)
+                duplicate["duplicate"] = True
+                return duplicate
         try:
             ARIA2.ensure_started()
         except Aria2Unavailable as error:
@@ -604,6 +681,119 @@ def remove_task(task_id: str) -> None:
         save_tasks()
 
 
+def collect_batch_items(body: dict) -> list[str]:
+    """Normalises the accepted request body shapes into a flat list of raw strings."""
+    items: list[str] = []
+    for key in ("links", "items"):
+        value = body.get(key)
+        if isinstance(value, str) and value.strip():
+            items.append(value)
+        elif isinstance(value, list):
+            for entry in value:
+                if isinstance(entry, str) and entry.strip():
+                    items.append(entry)
+                elif isinstance(entry, dict):
+                    for field in ("link", "url", "source", "text"):
+                        candidate = entry.get(field)
+                        if isinstance(candidate, str) and candidate.strip():
+                            items.append(candidate)
+                            break
+    for key in ("text", "link", "content"):
+        value = body.get(key)
+        if isinstance(value, str) and value.strip():
+            items.append(value)
+    return items
+
+
+def task_counts() -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for task in TASKS:
+        status = str(task.get("status") or "unknown")
+        counts[status] = counts.get(status, 0) + 1
+    return counts
+
+
+def add_batch(raw_items: list[str]) -> dict:
+    """Queues every link in the submitted texts; returns a per-item report."""
+    results: list[dict] = []
+    netdisk: list[dict] = []
+    errors: list[dict] = []
+    added = 0
+    duplicates = 0
+    for raw in raw_items:
+        for line in candidate_lines(raw):
+            share = parse_netdisk_link(line)
+            if share is not None:
+                entry = {"status": "netdisk", "kind": "netdisk", **share}
+                results.append(entry)
+                netdisk.append(entry)
+                continue
+            tokens = extract_tokens(line)
+            if not tokens:
+                entry = {
+                    "status": "error",
+                    "link": line[:200],
+                    "error": "未识别到链接：支持 magnet / thunder / http(s) / ftp",
+                }
+                results.append(entry)
+                errors.append(entry)
+                continue
+            for token in tokens:
+                try:
+                    task = add_download(token)
+                except (LinkError, Aria2Unavailable, Aria2Error) as error:
+                    entry = {"status": "error", "link": token[:200], "error": str(error)}
+                    errors.append(entry)
+                    results.append(entry)
+                    continue
+                if task.get("duplicate"):
+                    duplicates += 1
+                    results.append({"status": "duplicate", "link": token, "task": task})
+                else:
+                    added += 1
+                    results.append({"status": "added", "link": token, "task": task})
+    tasks = snapshot(do_sync=False)["tasks"] if added or duplicates else []
+    return {
+        "added": added,
+        "duplicates": duplicates,
+        "netdisk": netdisk,
+        "errors": errors,
+        "results": results,
+        "tasks": tasks,
+    }
+
+
+def batch_task_action(action: str, raw_ids: object) -> dict:
+    """Runs pause / resume / remove for one id or a list of ids."""
+    if isinstance(raw_ids, str):
+        ids = [raw_ids]
+    elif isinstance(raw_ids, list):
+        ids = [str(value) for value in raw_ids if str(value).strip()]
+    else:
+        ids = []
+    results: list[dict] = []
+    done = 0
+    for task_id in ids:
+        try:
+            if action == "pause":
+                task = pause_task(task_id)
+                results.append({"id": task_id, "ok": True, "task": task})
+            elif action == "resume":
+                task = resume_task(task_id)
+                results.append({"id": task_id, "ok": True, "task": task})
+            elif action == "remove":
+                remove_task(task_id)
+                results.append({"id": task_id, "ok": True})
+            else:
+                raise LinkError(f"未知操作：{action}")
+            done += 1
+        except KeyError:
+            results.append({"id": task_id, "ok": False, "error": "任务不存在。"})
+        except (LinkError, Aria2Error, Aria2Unavailable, OSError) as error:
+            results.append({"id": task_id, "ok": False, "error": str(error)})
+    return {"ok": done == len(ids) and len(ids) > 0, "count": done, "results": results}
+
+
 def init_tasks() -> None:
     os.makedirs(BASE_DIR, exist_ok=True)
     load_tasks()
@@ -620,7 +810,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
     server_version = "AuroraGateway/1.0"
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003 - stdlib signature
-        if self.path.startswith("/api/direct/"):
+        if self.path.startswith(("/api/direct/", "/api/downloads")):
             log(f"{self.command} {self.path} -> {args[1] if len(args) > 1 else ''}")
 
     # --- helpers ---------------------------------------------------------------------
@@ -651,6 +841,132 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
         self.close_connection = True
+
+    def _is_api_path(self) -> bool:
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        return path == "/healthz" or path == "/api/downloads" or path.startswith("/api/downloads/")
+
+    def _authorize_api(self) -> bool:
+        if API_TOKEN:
+            provided = ""
+            auth = self.headers.get("Authorization") or ""
+            if auth.lower().startswith("bearer "):
+                provided = auth[7:].strip()
+            if not provided:
+                provided = (self.headers.get("X-API-Token") or "").strip()
+            if not provided or not hmac.compare_digest(provided, API_TOKEN):
+                self._send_json(
+                    401, {"error": "Unauthorized: send Authorization: Bearer <AURORA_API_TOKEN>"}
+                )
+                return False
+            return True
+        host = self.client_address[0] if self.client_address else ""
+        if host in LOOPBACK_HOSTS:
+            return True
+        self._send_json(
+            403,
+            {"error": "API disabled for remote clients: set AURORA_API_TOKEN and send it as a Bearer token."},
+        )
+        return False
+
+    def _handle_api(self) -> bool:
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        if path == "/healthz":
+            if self.command != "GET":
+                self._send_json(405, {"error": "Method not allowed"})
+                return True
+            with TASKS_LOCK:
+                counts = task_counts()
+            proc_alive = ARIA2.proc is not None and ARIA2.proc.poll() is None
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "service": "aurora-gateway",
+                    "version": "1.0",
+                    "aria2Ready": proc_alive,
+                    "tasks": sum(counts.values()),
+                    "active": counts.get("active", 0),
+                    "uptime": int(time.time() - STARTED_AT),
+                },
+            )
+            return True
+        if path != "/api/downloads" and not path.startswith("/api/downloads/"):
+            return False
+        if not self._authorize_api():
+            return True
+        try:
+            if path == "/api/downloads" and self.command == "GET":
+                data = snapshot()
+                query = parse_qs(urlparse(self.path).query)
+                wanted = [
+                    value.strip().lower()
+                    for value in ",".join(query.get("status", [])).split(",")
+                    if value.strip()
+                ]
+                if wanted:
+                    data["tasks"] = [
+                        task
+                        for task in data["tasks"]
+                        if str(task.get("status") or "").lower() in wanted
+                    ]
+                data["counts"] = task_counts()
+                self._send_json(200, data)
+                return True
+            if self.command != "POST":
+                self._send_json(405, {"error": "Method not allowed"})
+                return True
+            body = self._read_json_body()
+            if path in ("/api/downloads/batch", "/api/downloads/add"):
+                raw_items = collect_batch_items(body)
+                if not raw_items:
+                    self._send_json(
+                        400, {"error": "请求需包含 links / items 数组、text 文本或 link 字段。"}
+                    )
+                    return True
+                result = add_batch(raw_items)
+                if path == "/api/downloads/add":
+                    created = [
+                        item["task"]
+                        for item in result["results"]
+                        if item.get("task") and not item["task"].get("duplicate")
+                    ]
+                    if len(created) == 1:
+                        result["task"] = created[0]
+                self._send_json(200, result)
+                return True
+            if path in ("/api/downloads/pause", "/api/downloads/resume", "/api/downloads/remove"):
+                action = path.rsplit("/", 1)[1]
+                raw_ids = body.get("ids") if "ids" in body else body.get("id")
+                if raw_ids in (None, "", []):
+                    self._send_json(400, {"error": "缺少 id 或 ids。"})
+                    return True
+                result = batch_task_action(action, raw_ids)
+                if isinstance(raw_ids, str):
+                    first = result["results"][0] if result["results"] else None
+                    if not first or not first.get("ok"):
+                        error_text = first.get("error", "操作失败") if first else "操作失败"
+                        status_code = 404 if error_text == "任务不存在。" else 400
+                        self._send_json(status_code, {"error": error_text})
+                        return True
+                    payload: dict = {"ok": True}
+                    if "task" in first:
+                        payload["task"] = first["task"]
+                    self._send_json(200, payload)
+                    return True
+                self._send_json(200, result)
+            else:
+                self._send_json(404, {"error": "Unknown downloads API endpoint"})
+        except LinkError as error:
+            self._send_json(400, {"error": str(error)})
+        except Aria2Unavailable as error:
+            self._send_json(503, {"error": str(error)})
+        except Aria2Error as error:
+            self._send_json(502, {"error": str(error)})
+        except OSError as error:
+            log(f"downloads API failed: {error}")
+            self._send_json(500, {"error": f"下载器错误：{error}"})
+        return True
 
     def _handle_direct(self) -> bool:
         path = urlparse(self.path).path
@@ -756,31 +1072,41 @@ class GatewayHandler(BaseHTTPRequestHandler):
     # --- HTTP methods ----------------------------------------------------------------
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib naming
-        if not self._handle_direct():
+        if not self._handle_api() and not self._handle_direct():
             self._proxy()
 
     def do_HEAD(self) -> None:  # noqa: N802
-        if not self._handle_direct():
+        if self._is_api_path():
+            self._handle_api()
+        elif not self._handle_direct():
             self._proxy()
 
     def do_POST(self) -> None:  # noqa: N802
-        if not self._handle_direct():
+        if not self._handle_api() and not self._handle_direct():
             self._proxy()
 
     def do_PUT(self) -> None:  # noqa: N802
-        if not self._handle_direct():
+        if self._is_api_path():
+            self._handle_api()
+        elif not self._handle_direct():
             self._proxy()
 
     def do_DELETE(self) -> None:  # noqa: N802
-        if not self._handle_direct():
+        if self._is_api_path():
+            self._handle_api()
+        elif not self._handle_direct():
             self._proxy()
 
     def do_OPTIONS(self) -> None:  # noqa: N802
-        if not self._handle_direct():
+        if self._is_api_path():
+            self._handle_api()
+        elif not self._handle_direct():
             self._proxy()
 
     def do_PATCH(self) -> None:  # noqa: N802
-        if not self._handle_direct():
+        if self._is_api_path():
+            self._handle_api()
+        elif not self._handle_direct():
             self._proxy()
 
 

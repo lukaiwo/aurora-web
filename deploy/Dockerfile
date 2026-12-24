@@ -47,16 +47,20 @@ COPY --from=builder /src/target/release/torrentplayer /usr/local/bin/torrentplay
 COPY --from=builder /src/ui/dist /opt/torrentplayer/ui
 COPY deploy/gateway.py /opt/torrentplayer/gateway.py
 COPY deploy/entrypoint-web.sh /opt/torrentplayer/entrypoint-web.sh
-RUN chmod 755 /opt/torrentplayer/gateway.py /opt/torrentplayer/entrypoint-web.sh
+COPY deploy/mcp_server.py /opt/torrentplayer/mcp_server.py
+RUN chmod 755 /opt/torrentplayer/gateway.py /opt/torrentplayer/entrypoint-web.sh /opt/torrentplayer/mcp_server.py
 
 ENV TORRENTPLAYER_PROFILE_DIR=/data \
     TORRENTPLAYER_WEB_DIR=/opt/torrentplayer/ui \
     TORRENTPLAYER_WEB_ADDR=127.0.0.1:8788 \
     TORRENTPLAYER_GATEWAY_ADDR=0.0.0.0:8787 \
     DIRECT_DOWNLOAD_DIR=/data/direct \
+    AURORA_API_TOKEN= \
     HOME=/data
 
 EXPOSE 8787
 VOLUME ["/data"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=3).read()"
 USER torrentplayer
 ENTRYPOINT ["/opt/torrentplayer/entrypoint-web.sh"]

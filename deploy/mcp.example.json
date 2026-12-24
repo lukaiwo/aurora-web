@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "aurora": {
+      "command": "python3",
+      "args": ["/path/to/aurora-web/deploy/mcp_server.py"],
+      "env": {
+        "AURORA_API_URL": "http://127.0.0.1:8787",
+        "AURORA_API_TOKEN": "same-token-as-deploy-env"
+      }
+    }
+  }
+}
