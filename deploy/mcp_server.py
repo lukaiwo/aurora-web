@@ -16,7 +16,7 @@ Environment:
   AURORA_API_TOKEN  bearer token matching the gateway's AURORA_API_TOKEN (or TORRENTPLAYER_WEB_TOKEN)
   AURORA_API_TIMEOUT seconds per request (default 30)
 
-Run:  AURORA_API_URL=http://192.168.5.41:8787 AURORA_API_TOKEN=... python3 deploy/mcp_server.py
+Run:  AURORA_API_URL=http://<gateway-host>:8787 AURORA_API_TOKEN=... python3 deploy/mcp_server.py
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ TOOLS = [
             "Queue downloads in Aurora. Accepts an array `links` or newline-separated `text`; each entry may be a "
             "magnet link, a 迅雷 thunder:// link, an http(s)/ftp direct link, or 百度网盘 / 夸克网盘 share text. "
             "Netdisk shares are recognised (URL + extraction code) and returned in `netdisk`, not downloaded. "
+            "Set `dir` to save into another folder whitelisted via AURORA_ALLOWED_DOWNLOAD_DIRS on the gateway. "
             "Returns counts plus per-item results."
         ),
         "inputSchema": {
@@ -56,13 +57,23 @@ TOOLS = [
                     "type": "string",
                     "description": "Newline-separated links or share texts to queue.",
                 },
+                "dir": {
+                    "type": "string",
+                    "description": (
+                        "Absolute target folder on the gateway. Must be listed in "
+                        "AURORA_ALLOWED_DOWNLOAD_DIRS (or the default DIRECT_DOWNLOAD_DIR)."
+                    ),
+                },
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "list_downloads",
-        "description": "List Aurora download tasks with status, progress, speed and files. Optional status filter.",
+        "description": (
+            "List Aurora download tasks with status, progress, speed and files. Optional status filter. "
+            "The response includes `baseDir` (default save folder) and `allowedDirs` (all folders accepted by `add_downloads.dir`)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -170,6 +181,8 @@ def call_tool(name: str, arguments: dict) -> dict:
             payload["links"] = [str(item) for item in arguments["links"]]
         if isinstance(arguments.get("text"), str) and arguments["text"].strip():
             payload["text"] = arguments["text"]
+        if isinstance(arguments.get("dir"), str) and arguments["dir"].strip():
+            payload["dir"] = arguments["dir"].strip()
         if not payload:
             raise ValueError("provide `links` (array) or `text` (newline-separated string)")
         return api_request("POST", "/api/downloads/batch", payload)

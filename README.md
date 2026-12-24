@@ -11,6 +11,7 @@ Aurora 把「找资源 → 下载 / 播放」收进一个页面：搜磁力、�
 - **Aggregated search / 聚合搜索**: query public indexers, filter by resolution, seeders, size and source; the best pick is flagged automatically. 按关键词检索公开索引源，按清晰度、做种数、体积、来源筛选排序，自动标出 Best pick。
 - **Stream while downloading / 边下边播**: powered by librqbit and Aurora's own streaming engine — hit Play and seek. 点 Play 即可起播并支持拖动进度条。
 - **Direct downloads / 直链下载**: decodes `thunder://` (迅雷) links and accepts `magnet:`, `http(s)://`, `ftp://`; pause, resume, remove, and tasks come back after a restart. 迅雷链接自动解码，支持 `magnet:`、`http(s)://`、`ftp://`，可暂停、继续、移除，重启后自动恢复任务。
+- **Custom save folders / 自定义保存目录**: mount SMB/NFS shared folders into the container, whitelist them with `AURORA_ALLOWED_DOWNLOAD_DIRS`, then pick a folder in the Downloads page or pass `dir` to the API / MCP; non-whitelisted folders are rejected with `400`. 挂载 SMB/NFS 共享目录并加入白名单后，可在 Downloads 页选择或通过 API / MCP 的 `dir` 指定保存目录，越权目录返回 `400`。
 - **Netdisk recognition / 网盘链接识别**: paste Baidu Netdisk (百度网盘) and Quark (夸克网盘) share text, extract link and access code, copy / open the page in one click (no login or membership bypass). 粘贴百度网盘、夸克网盘分享文本自动提取链接与提取码，一键复制 / 打开网页（不绕过登录或会员解析）。
 - **Local library / 本地媒体库**: keeps watch progress grouped by torrent, resume anytime. 记录观看进度，按种子分组，随时续播。
 - **Network & privacy / 网络与隐私**: Direct, SOCKS5 proxy, WireGuard config; no telemetry, no account. 支持直连、SOCKS5 代理、WireGuard 配置，无遥测、无账号。
@@ -34,8 +35,44 @@ docker run -d --name aurora-web --restart unless-stopped \
 
 - **Data / 数据目录**: `/data` (`config/` settings, `data/` queue & library, `local/downloads/` torrent downloads, `direct/` direct downloads & task records).
 - **Ports / 端口**: 8787 public gateway, 8788 internal backend, 6800 aria2 RPC (loopback only).
-- **Environment / 环境变量**: `TORRENTPLAYER_WEB_TOKEN` (Bearer token for `/api`), `TORRENTPLAYER_ALLOWED_HOSTS` (extra allowed Hosts), `AURORA_API_TOKEN` (Bearer token for the automation API / MCP; loopback-only when empty). See `deploy/.env.example`.
+- **Environment / 环境变量**: `TORRENTPLAYER_WEB_TOKEN` (Bearer token for `/api`), `TORRENTPLAYER_ALLOWED_HOSTS` (extra allowed Hosts), `AURORA_API_TOKEN` (Bearer token for the automation API / MCP; loopback-only when empty), `AURORA_ALLOWED_DOWNLOAD_DIRS` (comma-separated extra save folders inside the container; see below). See `deploy/.env.example`.
 - **Container config / 容器配置**: `deploy/docker-compose.yml` ships a service named `aurora-web` with a `/healthz` healthcheck, JSON log rotation (`10m` × 3), `/data` volume and port 8787; `deploy/.env.example` holds the environment template. 含 `/healthz` 健康检查、日志轮转、`/data` 数据卷与 8787 端口映射。
+
+### Custom download folders / 自定义保存目录
+
+The default save folder is `DIRECT_DOWNLOAD_DIR` (`/data/direct` in the container). To save into a NAS / shared folder (SMB/CIFS, NFS or an extra host disk) as described in issue #1:
+
+默认保存目录为 `DIRECT_DOWNLOAD_DIR`（容器内 `/data/direct`）。如需保存到 NAS / 共享目录（SMB/CIFS、NFS 或额外磁盘）：
+
+1. Mount the share into the container, e.g. add to `services.aurora-web.volumes` in `deploy/docker-compose.yml` (full SMB/NFS named-volume examples are in the commented `volumes:` block at the bottom of that file). 把共享目录挂进容器（compose 文件底部有完整的 SMB/NFS 命名卷示例）：
+   ```yaml
+   services:
+     aurora-web:
+       volumes:
+         - ./data:/data
+         - type: volume
+           source: smb_music
+           target: /mnt/music
+           volume:
+             nocopy: true
+   volumes:
+     smb_music:
+       driver: local
+       driver_opts:
+         type: cifs
+         o: "addr=nas.local,username=media,password=change-me,uid=10001,gid=10001,file_mode=0664,dir_mode=0775,iocharset=utf8"
+         device: "//nas.local/music"
+   ```
+   The container runs as uid/gid `10001`, so CIFS/NFS must allow that uid to write. 容器以 uid/gid `10001` 运行，共享目录需授予该用户写权限。
+2. Whitelist the **container-side** absolute path in `deploy/.env` (comma separated; the default folder is always allowed). 在 `.env` 中写入容器内的绝对路径白名单（逗号分隔，默认目录始终可用）：
+   ```env
+   AURORA_ALLOWED_DOWNLOAD_DIRS=/mnt/music,/mnt/videos
+   ```
+3. Restart the container (`docker compose up -d`). Then either pick the folder in **Downloads** page (a dropdown appears when extra folders exist), or pass it via the API / MCP:
+   - API: `POST /api/downloads/add` / `batch` with `"dir": "/mnt/music"` (see below).
+   - MCP: `add_downloads` with `dir: "/mnt/music"`.
+   - Every task is written to `<dir>/<taskId>/...`; tasks saved with a custom folder are restored to the same folder after a gateway restart. 每个任务落盘到 `<目录>/<任务ID>/`，网关重启后按原目录恢复。
+   - A relative path or a folder not in the whitelist returns HTTP `400`. 相对路径或未列入白名单的目录返回 `400`。
 
 ## Automation API / 自动化 API
 
@@ -54,7 +91,7 @@ All errors return `{"error": "<message>"}` with an HTTP status: 失败统一返�
 
 | Status | Meaning / 含义 |
 | --- | --- |
-| `400` | Invalid JSON, missing/empty `id`/`ids`/links, unreadable link, `ed2k://` or unsupported action / 参数或链接无效 |
+| `400` | Invalid JSON, missing/empty `id`/`ids`/links, unreadable link, `ed2k://`, unsupported action, or a `dir` outside `AURORA_ALLOWED_DOWNLOAD_DIRS` / 参数、链接无效或保存目录不在白名单 |
 | `401` | Missing or wrong token / 缺少或错误的 token |
 | `403` | Remote caller while no API token is configured / 未配置 token 时远程调用 |
 | `404` | Unknown task id or endpoint / 任务或接口不存在 |
@@ -68,8 +105,8 @@ All errors return `{"error": "<message>"}` with an HTTP status: 失败统一返�
 | Method & path | Auth | Body / query | Returns |
 | --- | --- | --- | --- |
 | `GET /healthz` | — | — | `{ ok, service, version, aria2Ready, tasks, active, uptime }` |
-| `GET /api/downloads` | Bearer | `?status=active,waiting` (optional) | `{ tasks, counts, baseDir, aria2Ready, aria2Error }` |
-| `POST /api/downloads/batch` | Bearer | `{"text": "..."}` or `{"links": [...]}` / `{"items": [...]}` | `{ added, duplicates, netdisk, errors, results, tasks }` |
+| `GET /api/downloads` | Bearer | `?status=active,waiting` (optional) | `{ tasks, counts, baseDir, allowedDirs, aria2Ready, aria2Error }` |
+| `POST /api/downloads/batch` | Bearer | `{"text": "..."}` or `{"links": [...]}` / `{"items": [...]}`; optional `"dir": "/mnt/music"` | `{ added, duplicates, netdisk, errors, results, tasks }` |
 | `POST /api/downloads/add` | Bearer | same as batch | batch result plus `task` when exactly one new task was created |
 | `POST /api/downloads/pause` | Bearer | `{"id": "..."}` or `{"ids": [...]}` | single `{ ok, task }` or batch `{ ok, count, results }` |
 | `POST /api/downloads/resume` | Bearer | `{"id": "..."}` or `{"ids": [...]}` | single `{ ok, task }` or batch `{ ok, count, results }` |
@@ -121,6 +158,7 @@ Query parameter `status` filters by comma-separated task statuses (`waiting`, `a
       "connections": 8,
       "error": null,
       "dir": "/data/direct/7872a8635393",
+      "targetDir": "/data/direct",
       "files": [
         { "path": "7872a8635393/ls-lR.gz", "name": "ls-lR.gz", "length": 41143708, "completedLength": 2097152 }
       ],
@@ -129,6 +167,7 @@ Query parameter `status` filters by comma-separated task statuses (`waiting`, `a
   ],
   "counts": { "active": 1, "complete": 1 },
   "baseDir": "/data/direct",
+  "allowedDirs": ["/data/direct"],
   "aria2Ready": true,
   "aria2Error": null
 }
@@ -150,7 +189,8 @@ Query parameter `status` filters by comma-separated task statuses (`waiting`, `a
 | `downloadSpeed` | int | Bytes per second / 当前速度 |
 | `connections` | int | Peer / HTTP connections / 连接数 |
 | `error` | string \| null | Friendly failure message / 失败原因 |
-| `dir` | string | Server-side folder for this task / 服务端保存目录 |
+| `dir` | string | Server-side folder for this task (`<targetDir>/<id>`) / 服务端任务保存目录 |
+| `targetDir` | string | Whitelisted root folder chosen when adding the task (defaults to `baseDir`) / 添加任务时选择的保存根目录（默认 `baseDir`） |
 | `files` | array | `{ path, name, length, completedLength }` entries / 文件列表 |
 | `createdAt` | int | Creation time, Unix milliseconds / 创建时间戳（毫秒） |
 
@@ -164,13 +204,16 @@ Accepts any combination of these body fields (all optional, at least one require
 | `links` | string[] | Each entry may be a link or a share text / 链接或分享文本数组 |
 | `items` | array | Entries may be strings or objects with `link` / `url` / `source` / `text` |
 | `link` | string | Single link convenience field / 单条链接快捷字段 |
+| `dir` | string | Optional save folder; absolute path listed in `AURORA_ALLOWED_DOWNLOAD_DIRS` (or `baseDir`). Omit to use `baseDir`. 可选保存目录，必须是白名单内的绝对路径，省略则用默认目录 |
 
 Parsing rules / 解析规则:
 - A line containing a 百度网盘 or 夸克网盘 share link is returned in `netdisk` with its extraction code and is **not** queued. 百度/夸克分享只识别（链接 + 提取码），不入队。
 - Other lines are scanned for `thunder://`, `magnet:?`, `ed2k://`, `http(s)://`, `ftp://` tokens; punctuation around them is trimmed. 其余文本提取链接。
 - `thunder://` is decoded to its real URL / magnet. 迅雷链接解码真实地址。
 - `ed2k://` and lines without any link are reported under `errors` (per-item, the request still succeeds). ed2k 与无链接行逐条报错，请求仍返回 200。
-- Duplicates (same magnet `btih` or same resolved URL while `waiting` / `active` / `paused`) are reported as `duplicate` without creating a new task. 重复任务返回 duplicate。
+- Duplicates (same magnet `btih` or same resolved URL in the same target folder while `waiting` / `active` / `paused`) are reported as `duplicate` without creating a new task. Same link may be queued again into a different whitelisted folder. 同一保存目录下的重复任务返回 duplicate；同一链接可另行添加到其他白名单目录。
+- A non-whitelisted or relative `dir` fails the whole request with `400`. 不在白名单或非绝对路径的 `dir` 使整个请求返回 `400`。
+- The response's `tasks[].targetDir` records the chosen root (`/data/direct` by default) and `tasks[].dir` is `<targetDir>/<taskId>`. `targetDir` 记录所选根目录，`dir` 为 `<targetDir>/<taskId>`。
 
 Request examples / 请求示例:
 
@@ -182,6 +225,11 @@ curl -X POST http://<host>:8787/api/downloads/batch \
 curl -X POST http://<host>:8787/api/downloads/batch \
   -H "Authorization: Bearer $AURORA_API_TOKEN" -H "Content-Type: application/json" \
   -d '{"links":["https://mirrors.tuna.tsinghua.edu.cn/ubuntu/ls-lR.gz"]}'
+
+# Save into a whitelisted shared folder (AURORA_ALLOWED_DOWNLOAD_DIRS=/mnt/music):
+curl -X POST http://<host>:8787/api/downloads/batch \
+  -H "Authorization: Bearer $AURORA_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"links":["https://mirrors.tuna.tsinghua.edu.cn/ubuntu/ls-lR.gz"],"dir":"/mnt/music"}'
 ```
 
 Response example / 响应示例:
@@ -299,8 +347,8 @@ The bundled frontend calls these without a token; they mirror the older API and 
 
 | Method & path | Body | Returns |
 | --- | --- | --- |
-| `GET /api/direct/list` | — | `{ tasks, baseDir, aria2Ready, aria2Error }` |
-| `POST /api/direct/add` | `{"link": "..."}` | `{ task }` |
+| `GET /api/direct/list` | — | `{ tasks, baseDir, allowedDirs, aria2Ready, aria2Error }` |
+| `POST /api/direct/add` | `{"link": "...", "dir"?: "..."}` | `{ task }` |
 | `POST /api/direct/pause` / `resume` | `{"id": "..."}` | `{ ok, task }` |
 | `POST /api/direct/remove` | `{"id": "..."}` | `{ ok }` |
 
@@ -320,8 +368,8 @@ The bundled frontend calls these without a token; they mirror the older API and 
 
 | Tool | Arguments | Calls | Returns |
 | --- | --- | --- | --- |
-| `add_downloads` | `links?: string[]`, `text?: string` (at least one) | `POST /api/downloads/batch` | Batch result JSON (`added`, `duplicates`, `netdisk`, `errors`, `results`, `tasks`) |
-| `list_downloads` | `status?: string` (e.g. `"active,waiting"`) | `GET /api/downloads` | `{ tasks, counts, baseDir, aria2Ready, aria2Error }` |
+| `add_downloads` | `links?: string[]`, `text?: string` (at least one), `dir?: string` | `POST /api/downloads/batch` | Batch result JSON (`added`, `duplicates`, `netdisk`, `errors`, `results`, `tasks`) |
+| `list_downloads` | `status?: string` (e.g. `"active,waiting"`) | `GET /api/downloads` | `{ tasks, counts, baseDir, allowedDirs, aria2Ready, aria2Error }` |
 | `pause_download` | `id?: string` or `ids?: string[]` | `POST /api/downloads/pause` | Single `{ ok, task }` or batch `{ ok, count, results }` |
 | `resume_download` | `id?: string` or `ids?: string[]` | `POST /api/downloads/resume` | Single `{ ok, task }` or batch `{ ok, count, results }` |
 | `remove_download` | `id?: string` or `ids?: string[]` | `POST /api/downloads/remove` | Single `{ ok }` or batch `{ ok, count, results }` |
@@ -350,6 +398,7 @@ Copy `deploy/mcp.example.json` into your MCP client config and adjust paths/env.
 
 Example prompts / 示例指令:
 - “把这三个磁力链接加到 Aurora 下载队列” → `add_downloads` with `links` → returns queued tasks and any netdisk/errors.
+- “把这条链接下载到 /mnt/music” → `add_downloads` with `links` and `dir: "/mnt/music"` (folder must be whitelisted on the gateway).
 - “看看 Aurora 还在下什么” → `list_downloads` with `status: "active"`.
 - “暂停任务 4c603091a135” → `pause_download` with `id`.
 

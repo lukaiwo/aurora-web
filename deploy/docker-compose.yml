@@ -6,6 +6,11 @@
 # AURORA_API_TOKEN (automation API + MCP), TORRENTPLAYER_WEB_TOKEN (backend /api) and
 # TORRENTPLAYER_ALLOWED_HOSTS.
 #
+# Custom download folders (e.g. an SMB/NFS shared folder): mount the share into the container
+# and list the container-side absolute path in AURORA_ALLOWED_DOWNLOAD_DIRS (comma separated).
+# The API `dir` field and the Downloads page folder picker only accept whitelisted folders;
+# see the commented examples in `volumes:` and the `volumes:` block at the bottom.
+#
 # Automation API: POST http://<host>:8787/api/downloads/batch with
 #   Authorization: Bearer $AURORA_API_TOKEN
 # MCP server (stdio): deploy/mcp_server.py with AURORA_API_URL / AURORA_API_TOKEN.
@@ -26,12 +31,30 @@ services:
       TORRENTPLAYER_WEB_ADDR: 127.0.0.1:8788
       TORRENTPLAYER_GATEWAY_ADDR: 0.0.0.0:8787
       DIRECT_DOWNLOAD_DIR: /data/direct
+      # Extra save folders (absolute container paths, comma separated); /data/direct is always allowed.
+      AURORA_ALLOWED_DOWNLOAD_DIRS: ${AURORA_ALLOWED_DOWNLOAD_DIRS:-}
       AURORA_API_TOKEN: ${AURORA_API_TOKEN:-}
       TORRENTPLAYER_WEB_TOKEN: ${TORRENTPLAYER_WEB_TOKEN:-}
       TORRENTPLAYER_ALLOWED_HOSTS: ${TORRENTPLAYER_ALLOWED_HOSTS:-}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - ./data:/data
+      # --- Optional custom download folders -------------------------------------------------
+      # Mount an SMB/CIFS share (NAS or Windows PC) and whitelist /mnt/music in .env, e.g.
+      # AURORA_ALLOWED_DOWNLOAD_DIRS=/mnt/music,/mnt/videos  (files land in /mnt/music/<taskId>/):
+      #   - type: volume
+      #     source: smb_music
+      #     target: /mnt/music
+      #     volume:
+      #       nocopy: true
+      # NFS export example:
+      #   - type: volume
+      #     source: nfs_videos
+      #     target: /mnt/videos
+      #     volume:
+      #       nocopy: true
+      # A local host folder works too (must be writable by uid 10001):
+      #   - /srv/media/music:/mnt/music
     healthcheck:
       test:
         - CMD
@@ -52,3 +75,19 @@ services:
     # ports:
     #   - "6881:6881"
     #   - "6881:6881/udp"
+
+# Named volumes for the SMB / NFS examples in `volumes:` above (uncomment and adjust).
+# The container runs as uid/gid 10001, so CIFS mounts must pass uid=10001,gid=10001.
+# volumes:
+#   smb_music:
+#     driver: local
+#     driver_opts:
+#       type: cifs
+#       o: "addr=nas.local,username=media,password=change-me,uid=10001,gid=10001,file_mode=0664,dir_mode=0775,iocharset=utf8"
+#       device: "//nas.local/music"
+#   nfs_videos:
+#     driver: local
+#     driver_opts:
+#       type: nfs
+#       o: "addr=nas.local,nfsvers=4,rw,noatime"
+#       device: ":/volume1/videos"

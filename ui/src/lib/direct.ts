@@ -37,6 +37,8 @@ export interface DirectTask {
 export interface DirectList {
   tasks: DirectTask[];
   baseDir: string;
+  /** Writable target folders offered by the gateway (`AURORA_ALLOWED_DOWNLOAD_DIRS`). */
+  allowedDirs: string[];
   aria2Ready: boolean;
   aria2Error: string | null;
 }
@@ -84,10 +86,10 @@ export function listDirectDownloads(): Promise<DirectList> {
   return request<DirectList>('list');
 }
 
-export function addDirectDownload(link: string): Promise<DirectTask> {
+export function addDirectDownload(link: string, dir?: string): Promise<DirectTask> {
   return request<{ task: DirectTask }>('add', {
     method: 'POST',
-    body: JSON.stringify({ link }),
+    body: JSON.stringify(dir ? { link, dir } : { link }),
   }).then((result) => result.task);
 }
 

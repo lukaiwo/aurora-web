@@ -98,6 +98,54 @@ class LinkError(ValueError):
     """A user-facing link validation error."""
 
 
+def _normalise_dir(path: str) -> str:
+    return os.path.realpath(os.path.abspath(path))
+
+
+def _load_allowed_download_dirs() -> list[str]:
+    """Whitelisted save folders: DIRECT_DOWNLOAD_DIR plus AURORA_ALLOWED_DOWNLOAD_DIRS."""
+    dirs = [BASE_DIR]
+    base_real = os.path.realpath(BASE_DIR)
+    raw = os.environ.get("AURORA_ALLOWED_DOWNLOAD_DIRS", "")
+    for entry in raw.split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        if not os.path.isabs(item):
+            log(f"ignoring relative AURORA_ALLOWED_DOWNLOAD_DIRS entry: {item}")
+            continue
+        candidate = _normalise_dir(item)
+        if candidate != base_real and candidate not in dirs:
+            dirs.append(candidate)
+    return dirs
+
+
+ALLOWED_DOWNLOAD_DIRS = _load_allowed_download_dirs()
+
+
+def allowed_dirs() -> list[str]:
+    """Folders accepted by the API as a save target (the first entry is the default)."""
+    return list(ALLOWED_DOWNLOAD_DIRS)
+
+
+def resolve_download_dir(raw_dir: object) -> str:
+    """Validates a requested save folder against the whitelist; empty means BASE_DIR."""
+    text = raw_dir.strip() if isinstance(raw_dir, str) else ""
+    if not text:
+        return BASE_DIR
+    if not os.path.isabs(text):
+        raise LinkError(f"保存目录必须是绝对路径：{text}")
+    candidate = _normalise_dir(text)
+    if candidate == os.path.realpath(BASE_DIR):
+        return BASE_DIR
+    for allowed in ALLOWED_DOWNLOAD_DIRS:
+        if candidate == os.path.realpath(allowed):
+            return allowed
+    raise LinkError(
+        f"保存目录不在允许的白名单中：{text}（请将其加入 AURORA_ALLOWED_DOWNLOAD_DIRS）"
+    )
+
+
 class Aria2Error(RuntimeError):
     """aria2 JSON-RPC returned an error."""
 
@@ -451,12 +499,15 @@ def apply_status(task: dict, state: dict) -> bool:
         completed = total
         speed = 0
     files = []
+    target_root = str(task.get("targetDir") or BASE_DIR)
     for entry in state.get("files") or []:
         if not isinstance(entry, dict):
             continue
         path = str(entry.get("path") or "")
         display = path
-        if path.startswith(BASE_DIR + os.sep):
+        if path.startswith(target_root + os.sep):
+            display = path[len(target_root) + 1 :]
+        elif path.startswith(BASE_DIR + os.sep):
             display = path[len(BASE_DIR) + 1 :]
         files.append(
             {
@@ -566,6 +617,7 @@ def snapshot(do_sync: bool = True) -> dict:
     return {
         "tasks": tasks,
         "baseDir": BASE_DIR,
+        "allowedDirs": allowed_dirs(),
         "aria2Ready": ready,
         "aria2Error": aria_error,
     }
@@ -575,8 +627,9 @@ def new_task_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
-def add_download(raw_link: str) -> dict:
+def add_download(raw_link: str, target_dir: object = None) -> dict:
     info = parse_link(raw_link)
+    chosen_dir = resolve_download_dir(target_dir)
     with TASKS_LOCK:
         key = dedupe_key(info["protocol"], info["resolved"])
         for existing in TASKS:
@@ -585,6 +638,7 @@ def add_download(raw_link: str) -> dict:
             )
             if (
                 same_key == key
+                and (existing.get("targetDir") or BASE_DIR) == chosen_dir
                 and existing.get("status") in ("waiting", "active", "paused")
             ):
                 duplicate = dict(existing)
@@ -595,7 +649,7 @@ def add_download(raw_link: str) -> dict:
         except Aria2Unavailable as error:
             raise Aria2Unavailable(str(error)) from error
         task_id = new_task_id()
-        directory = os.path.join(BASE_DIR, task_id)
+        directory = os.path.join(chosen_dir, task_id)
         os.makedirs(directory, exist_ok=True)
         try:
             gid = ARIA2.add_uri(info["resolved"], info["protocol"], directory)
@@ -616,6 +670,7 @@ def add_download(raw_link: str) -> dict:
             "connections": 0,
             "error": None,
             "dir": directory,
+            "targetDir": chosen_dir,
             "files": [],
             "createdAt": int(time.time() * 1000),
         }
@@ -713,8 +768,9 @@ def task_counts() -> dict[str, int]:
     return counts
 
 
-def add_batch(raw_items: list[str]) -> dict:
+def add_batch(raw_items: list[str], target_dir: object = None) -> dict:
     """Queues every link in the submitted texts; returns a per-item report."""
+    chosen_dir = resolve_download_dir(target_dir)  # fail fast on a non-whitelisted folder
     results: list[dict] = []
     netdisk: list[dict] = []
     errors: list[dict] = []
@@ -740,7 +796,7 @@ def add_batch(raw_items: list[str]) -> dict:
                 continue
             for token in tokens:
                 try:
-                    task = add_download(token)
+                    task = add_download(token, chosen_dir)
                 except (LinkError, Aria2Unavailable, Aria2Error) as error:
                     entry = {"status": "error", "link": token[:200], "error": str(error)}
                     errors.append(entry)
@@ -924,7 +980,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         400, {"error": "请求需包含 links / items 数组、text 文本或 link 字段。"}
                     )
                     return True
-                result = add_batch(raw_items)
+                result = add_batch(raw_items, body.get("dir"))
                 if path == "/api/downloads/add":
                     created = [
                         item["task"]
@@ -984,7 +1040,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         try:
             body = self._read_json_body()
             if path == "/api/direct/add":
-                task = add_download(str(body.get("link") or ""))
+                task = add_download(str(body.get("link") or ""), body.get("dir"))
                 self._send_json(200, {"task": task})
             elif path == "/api/direct/pause":
                 self._send_json(200, {"ok": True, "task": pause_task(str(body.get("id") or ""))})

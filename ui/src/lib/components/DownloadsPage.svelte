@@ -29,6 +29,8 @@
   let loaded = $state(false);
   let loadError = $state<string | null>(null);
   let input = $state('');
+  /** Selected gateway target folder; empty means the default folder. */
+  let targetDir = $state('');
   let adding = $state(false);
   let actionError = $state<string | null>(null);
   let notice = $state<string | null>(null);
@@ -39,6 +41,16 @@
 
   const netdisk = $derived(parseNetdiskLink(input));
   const inputKind: LinkKind = $derived(netdisk !== null ? 'netdisk' : linkKind(input));
+  const allowedDirs = $derived(listing?.allowedDirs ?? []);
+  const extraDirs = $derived(
+    allowedDirs.filter((dir) => dir !== (listing?.baseDir ?? '')),
+  );
+
+  $effect(() => {
+    if (targetDir !== '' && !allowedDirs.includes(targetDir)) {
+      targetDir = '';
+    }
+  });
 
   onMount(() => {
     let stopped = false;
@@ -91,7 +103,7 @@
     adding = true;
     actionError = null;
     try {
-      const task = await addDirectDownload(text);
+      const task = await addDirectDownload(text, targetDir || undefined);
       input = '';
       flash(task.duplicate ? `已在下载列表中：${task.title}` : `已添加下载：${task.title}`);
       listing = await listDirectDownloads();
@@ -203,6 +215,19 @@
       autocomplete="off"
       spellcheck="false"
     />
+    {#if extraDirs.length > 0}
+      <select
+        class="dir-select"
+        bind:value={targetDir}
+        aria-label="保存目录"
+        title={targetDir === '' ? `默认目录：${listing?.baseDir ?? ''}` : `保存到：${targetDir}`}
+      >
+        <option value="">默认目录</option>
+        {#each extraDirs as dir (dir)}
+          <option value={dir}>{dir}</option>
+        {/each}
+      </select>
+    {/if}
     <button type="submit" disabled={adding || input.trim() === '' || netdisk !== null}>
       <Icon name="arrow-down" size="1rem" />
       {adding ? '添加中…' : netdisk !== null ? '网盘链接' : '下载'}
@@ -480,6 +505,38 @@
   .add-form button:disabled {
     cursor: default;
     opacity: 0.45;
+  }
+
+  .dir-select {
+    flex: none;
+    max-width: 13rem;
+    padding: 0.6rem 0.75rem;
+    border: 1px solid rgb(255 255 255 / 14%);
+    border-radius: 1.05rem;
+    background: rgb(9 17 36 / 78%);
+    color: var(--text);
+    font: inherit;
+    font-size: 0.82rem;
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+
+  .dir-select:focus-visible {
+    outline: 2px solid rgb(94 234 212 / 60%);
+    outline-offset: 1px;
+  }
+
+  @media (max-width: 720px) {
+    .add-form {
+      flex-wrap: wrap;
+    }
+
+    .dir-select {
+      order: 3;
+      width: calc(100% - 1rem);
+      max-width: none;
+      margin: 0 0.35rem 0.35rem;
+    }
   }
 
   .supported {
